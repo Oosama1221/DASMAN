@@ -1,16 +1,18 @@
 const { app, BrowserWindow, ipcMain, shell } = require('electron');
+const fs = require('fs');
 const path = require('path');
 
 let mainWindow = null;
 
 function createWindow() {
+  const iconPath = path.join(__dirname, 'icon.ico');
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 800,
     minWidth: 940,
     minHeight: 620,
     backgroundColor: '#0E0F12',
-    icon: path.join(__dirname, 'icon.ico'),
+    ...(fs.existsSync(iconPath) ? { icon: iconPath } : {}),
     title: 'DASMAN',
     autoHideMenuBar: true,
     webPreferences: {

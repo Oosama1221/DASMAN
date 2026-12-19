@@ -35,16 +35,24 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
 
-      - name: Install project dependencies
-        run: npm install --legacy-peer-deps
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
 
-      - name: Ensure Electron and Electron Builder are installed
-        run: npm install --no-save electron electron-builder
+      - name: Install dependencies (unified via Bun & bun.lock)
+        run: bun install --frozen-lockfile
 
-      - name: Build web frontend (Vite)
-        run: npm run build
+      - name: Type-check application
+        run: bun run lint
+
+      - name: Install Electron and Electron Builder (no lockfile mutation)
+        run: bun add --no-save -d electron electron-builder
+
+      - name: Build web frontend for desktop (Vite relative base)
+        run: bun run build:desktop
 
       - name: Build Windows Installer (DASMAN-Setup.exe)
         shell: pwsh
@@ -53,11 +61,11 @@ jobs:
         run: |
           if (Test-Path "electron/icon.ico") {
             Write-Host "Using custom icon: electron/icon.ico"
-            npx electron-builder --win nsis --x64 --publish never
+            bunx electron-builder --win nsis --x64 --publish never
           } else {
             Write-Host "No electron/icon.ico found; building with default Electron icon (add electron/icon.ico anytime for custom branding)."
             Get-Content "electron-builder.yml" | Where-Object { $_ -notmatch "icon\.ico" } | Set-Content "electron-builder.ci.yml"
-            npx electron-builder --config electron-builder.ci.yml --win nsis --x64 --publish never
+            bunx electron-builder --config electron-builder.ci.yml --win nsis --x64 --publish never
           }
 
       - name: Verify installer output
