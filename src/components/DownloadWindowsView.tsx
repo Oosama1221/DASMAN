@@ -3,6 +3,7 @@ import { Download, Monitor, CheckCircle2, Terminal, AlertCircle } from 'lucide-r
 import { Language } from '../types';
 import { DasmanLogo } from './DasmanLogo';
 import { t } from '../lib/i18n';
+import { apiUrl } from '../lib/api';
 
 interface InstallerStatus {
   available: boolean;
@@ -17,7 +18,7 @@ export const DownloadWindowsView: React.FC<{ language: Language }> = ({ language
   const [status, setStatus] = useState<InstallerStatus | null>(null);
 
   useEffect(() => {
-    fetch('/api/download/windows/status')
+    fetch(apiUrl('/api/download/windows/status'))
       .then((r) => r.json())
       .then((d) => setStatus(d as InstallerStatus))
       .catch(() => setStatus(null));

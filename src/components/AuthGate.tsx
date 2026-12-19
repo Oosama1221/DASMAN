@@ -23,6 +23,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { auth, db, googleProvider } from '../lib/firebase';
+import { apiUrl, isElectronApp } from '../lib/api';
 import { DasmanLogo } from './DasmanLogo';
 import { DEFAULT_PRIVATE_PREFS, Language, ThemeMode } from '../types';
 import { t } from '../lib/i18n';
@@ -92,12 +93,62 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     }
   }, [firebaseUser, needsOnboarding, needsEmailVerification, pendingEmail, displayName]);
 
-  useEffect(() => {
-    fetch('/api/auth/email-config-status')
+  const [serverConfigOpen, setServerConfigOpen] = useState(false);
+  const [desktopServerUrl, setDesktopServerUrl] = useState(() => window.dasmanDesktop?.getServerUrl?.() || '');
+  const [desktopServerSaved, setDesktopServerSaved] = useState('');
+
+  const checkEmailProvider = () => {
+    fetch(apiUrl('/api/auth/email-config-status'))
       .then((r) => r.json())
       .then((data) => setEmailProviderConfigured(Boolean(data.configured)))
       .catch(() => setEmailProviderConfigured(false));
+  };
+
+  useEffect(() => {
+    checkEmailProvider();
   }, []);
+
+  const formatAuthError = (err: unknown): string => {
+    const code = (err as { code?: string })?.code || '';
+    const rawMsg = err instanceof Error ? err.message : String(err || '');
+    if (code === 'auth/invalid-action-code' || rawMsg.includes('The requested action is invalid')) {
+      return language === 'ar'
+        ? 'انتهت صلاحية رابط التحقق أو أن تطبيق سطح المكتب يحتاج الاتصال عبر http://localhost. تأكد من تحديث التطبيق وإضافة localhost في Firebase Authorized Domains، ثم أعد المحاولة.'
+        : 'The auth action is invalid or expired. Ensure you are running the latest DASMAN desktop build (served via http://localhost) and that localhost is listed in Firebase Authorized Domains.';
+    }
+    if (code === 'auth/unauthorized-domain') {
+      return language === 'ar'
+        ? 'النطاق غير مصرح به في Firebase Console → Authentication → Settings → Authorized domains. أضف localhost ثم أعد المحاولة.'
+        : 'This domain is not authorized in Firebase Console → Authentication → Settings → Authorized domains. Add localhost and retry.';
+    }
+    if (code === 'auth/operation-not-supported-in-this-environment') {
+      return language === 'ar'
+        ? 'بيئة التشغيل الحالية لا تدعم هذه الطريقة. تأكد من تشغيل أحدث نسخة من DASMAN Desktop.'
+        : 'This environment does not support this sign-in method. Please run the updated DASMAN Desktop build.';
+    }
+    if (code === 'auth/popup-blocked') {
+      return language === 'ar'
+        ? 'تم حظر نافذة تسجيل الدخول. اسمح بفتح النوافذ المنبثقة ثم أعد المحاولة.'
+        : 'Sign-in popup was blocked. Please allow popups and try again.';
+    }
+    if (code === 'auth/operation-not-allowed') {
+      return language === 'ar'
+        ? 'مزوّد البريد وكلمة المرور غير مفعل بعد في Firebase Console. استخدم Google Sign-In أو فعّل Email/Password من Firebase Auth.'
+        : 'Email/Password sign-in is not enabled yet in Firebase Console. Use Google Sign-In or enable Email/Password in Firebase Auth.';
+    }
+    if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
+      return language === 'ar' ? 'البريد الإلكتروني أو كلمة المرور غير صحيحة.' : 'Invalid email or password.';
+    }
+    if (code === 'auth/email-already-in-use') {
+      return language === 'ar' ? 'هذا البريد الإلكتروني مسجل مسبقًا.' : 'This email is already registered.';
+    }
+    if (code === 'auth/network-request-failed' || rawMsg.includes('Failed to fetch')) {
+      return language === 'ar'
+        ? 'تعذر الاتصال بخادم DASMAN. تحقق من اتصال الإنترنت أو اضبط رابط الخادم من زر إعدادات الخادم أسفل الشاشة.'
+        : 'Unable to reach the DASMAN server. Check your internet connection or verify the Server URL below.';
+    }
+    return rawMsg || (language === 'ar' ? 'حدث خطأ غير متوقع.' : 'Unexpected authentication error.');
+  };
 
   // Real-time username validation against Firestore reservation index
   useEffect(() => {
@@ -136,7 +187,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
 
   const sendRealVerificationCode = async (targetEmail: string): Promise<boolean> => {
     setError('');
-    const resp = await fetch('/api/auth/send-verification', {
+    const resp = await fetch(apiUrl('/api/auth/send-verification'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email: targetEmail }),
@@ -149,6 +200,12 @@ export const AuthGate: React.FC<AuthGateProps> = ({
       } else if (data.error === 'RESEND_COOLDOWN') {
         setResendCooldown(Number(data.retryAfterSec || 60));
         setError(data.message || 'Please wait before resending.');
+      } else if (data.error === 'BACKEND_UNREACHABLE' || data.error === 'SERVER_URL_NOT_CONFIGURED') {
+        setError(
+          language === 'ar'
+            ? 'تعذر الوصول إلى خادم إرسال رموز التحقق. تأكد من رابط الخادم في إعدادات نسخة الكمبيوتر وأن الخادم يعمل.'
+            : data.message || 'Could not reach DASMAN verification server. Check the desktop Server URL.'
+        );
       } else {
         setError(data.message || 'Failed to send verification email.');
       }
@@ -172,17 +229,19 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     const lower = cleanUser.toLowerCase();
     const tagId = String(Math.floor(1000 + Math.random() * 9000));
 
-    // Check uniqueness right before creation
+    // Check uniqueness right before creation (skip rewrite if already reserved by this uid)
     const existingUsername = await getDoc(doc(db, 'usernames', lower));
     if (existingUsername.exists() && existingUsername.data()?.uid !== params.user.uid) {
       throw new Error(language === 'ar' ? 'اسم المستخدم مستخدم بالفعل' : 'Username is already taken.');
     }
 
-    await setDoc(doc(db, 'usernames', lower), {
-      uid: params.user.uid,
-      username: cleanUser,
-      createdAt: serverTimestamp(),
-    });
+    if (!existingUsername.exists()) {
+      await setDoc(doc(db, 'usernames', lower), {
+        uid: params.user.uid,
+        username: cleanUser,
+        createdAt: serverTimestamp(),
+      });
+    }
 
     await setDoc(doc(db, 'users', params.user.uid), {
       uid: params.user.uid,
@@ -225,18 +284,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
       await signInWithEmailAndPassword(auth, email.trim(), password);
       onProfileCompleted();
     } catch (err: unknown) {
-      const code = (err as { code?: string })?.code || '';
-      if (code === 'auth/operation-not-allowed') {
-        setError(
-          language === 'ar'
-            ? 'تسجيل الدخول بالبريد الإلكتروني غير مفعل بعد في Firebase Console. يمكنك استخدام الدخول عبر Google أو تفعيل Email/Password من لوحة Firebase Auth.'
-            : 'Email/Password sign-in is not yet enabled in Firebase Console. Use Google Sign-In or enable Email/Password under Firebase Authentication.'
-        );
-      } else if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
-        setError(language === 'ar' ? 'البريد الإلكتروني أو كلمة المرور غير صحيحة.' : 'Invalid email or password.');
-      } else {
-        setError(err instanceof Error ? err.message : 'Sign-in failed.');
-      }
+      setError(formatAuthError(err));
     } finally {
       setBusy(false);
     }
@@ -304,7 +352,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     setError('');
     try {
       const targetEmail = (pendingRegData?.email || email).trim().toLowerCase();
-      const resp = await fetch('/api/auth/verify-code', {
+      const resp = await fetch(apiUrl('/api/auth/verify-code'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: targetEmail, code }),
@@ -339,18 +387,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         onProfileCompleted();
       }, 900);
     } catch (err: unknown) {
-      const codeStr = (err as { code?: string })?.code || '';
-      if (codeStr === 'auth/email-already-in-use') {
-        setError(language === 'ar' ? 'هذا البريد الإلكتروني مسجل مسبقًا.' : 'This email is already registered.');
-      } else if (codeStr === 'auth/operation-not-allowed') {
-        setError(
-          language === 'ar'
-            ? 'تم التحقق من البريد! لكن مزود Email/Password غير مفعل في Firebase Console. يرجى تفعيله أو المتابعة بحساب Google.'
-            : 'Email verified! Please enable Email/Password in Firebase Console to create email accounts, or continue with Google.'
-        );
-      } else {
-        setError(err instanceof Error ? err.message : 'Verification failed.');
-      }
+      setError(formatAuthError(err));
     } finally {
       setBusy(false);
     }
@@ -373,9 +410,9 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         onProfileCompleted();
       }
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Google sign-in failed.';
+      const msg = err instanceof Error ? err.message : String(err || '');
       if (!msg.includes('popup-closed-by-user')) {
-        setError(msg);
+        setError(formatAuthError(err));
       }
     } finally {
       setBusy(false);
@@ -429,7 +466,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
           : 'Password reset link has been sent to your email.'
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not send reset email.');
+      setError(formatAuthError(err));
     } finally {
       setBusy(false);
     }
@@ -515,6 +552,15 @@ export const AuthGate: React.FC<AuthGateProps> = ({
       {/* Form Panel */}
       <div className="lg:col-span-6 flex flex-col justify-center items-center p-6 sm:p-10 relative">
         <div className="absolute top-6 end-6 flex items-center gap-2">
+          {isElectronApp() && (
+            <button
+              type="button"
+              onClick={() => setServerConfigOpen((v) => !v)}
+              className="px-3 py-1.5 rounded-lg bg-[#1A1B22] hover:bg-[#242631] border border-zinc-800 text-xs font-medium text-zinc-300 transition-colors whitespace-nowrap"
+            >
+              {language === 'ar' ? 'إعداد الخادم' : 'Server URL'}
+            </button>
+          )}
           <button
             type="button"
             onClick={onToggleLanguage}
@@ -524,6 +570,41 @@ export const AuthGate: React.FC<AuthGateProps> = ({
             <span>{language === 'ar' ? 'English' : 'العربية'}</span>
           </button>
         </div>
+
+        {isElectronApp() && serverConfigOpen && (
+          <div className="w-full max-w-md mb-4 p-4 rounded-xl bg-[#16171E] border border-zinc-800 space-y-2.5 text-xs">
+            <div className="font-semibold text-zinc-200">
+              {language === 'ar' ? 'رابط خادم DASMAN الخلفي (لإرسال رموز التحقق والصوت)' : 'DASMAN Backend Server URL'}
+            </div>
+            <div className="flex gap-2">
+              <input
+                type="url"
+                dir="ltr"
+                value={desktopServerUrl}
+                onChange={(e) => setDesktopServerUrl(e.target.value)}
+                placeholder="https://your-dasman-server.example.com"
+                className="flex-1 px-3 py-2 rounded-lg bg-[#0E0F12] border border-zinc-700 text-white font-mono-tabular focus:outline-none focus:border-violet-500"
+              />
+              <button
+                type="button"
+                onClick={async () => {
+                  const res = await window.dasmanDesktop?.setServerUrl?.(desktopServerUrl);
+                  if (res?.ok) {
+                    setDesktopServerSaved(language === 'ar' ? 'تم الحفظ!' : 'Saved!');
+                    checkEmailProvider();
+                    window.setTimeout(() => setDesktopServerSaved(''), 2000);
+                  } else {
+                    setError(res?.error || 'Invalid URL');
+                  }
+                }}
+                className="px-3.5 py-2 rounded-lg bg-violet-600 hover:bg-violet-500 text-white font-medium whitespace-nowrap"
+              >
+                {language === 'ar' ? 'حفظ' : 'Save'}
+              </button>
+            </div>
+            {desktopServerSaved && <div className="text-emerald-400">{desktopServerSaved}</div>}
+          </div>
+        )}
 
         <div className="w-full max-w-md space-y-6 animate-panel-in">
           <div className="flex lg:hidden items-center gap-3 justify-center mb-2">

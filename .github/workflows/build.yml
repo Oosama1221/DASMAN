@@ -16,6 +16,10 @@ on:
         type: boolean
         required: false
         default: false
+      server_url:
+        description: "Hosted DASMAN backend URL (optional, defaults to secret DASMAN_SERVER_URL)"
+        required: false
+        default: ""
   push:
     tags:
       - "v*"
@@ -47,6 +51,20 @@ jobs:
 
       - name: Type-check application
         run: bun run lint
+
+      - name: Configure Desktop Backend URL
+        shell: pwsh
+        env:
+          INPUT_URL: ${{ inputs.server_url }}
+          SECRET_URL: ${{ secrets.DASMAN_SERVER_URL }}
+        run: |
+          $url = if (-not [string]::IsNullOrWhiteSpace($env:INPUT_URL)) { $env:INPUT_URL.Trim() } elseif (-not [string]::IsNullOrWhiteSpace($env:SECRET_URL)) { $env:SECRET_URL.Trim() } else { "" }
+          if ($url) {
+            Write-Host "Embedding DASMAN backend URL: $url"
+            @{ serverUrl = $url.TrimEnd('/') } | ConvertTo-Json | Set-Content -Path "electron/server-config.json" -Encoding UTF8
+          } else {
+            Write-Host "Keeping bundled electron/server-config.json URL"
+          }
 
       - name: Install Electron and Electron Builder (no lockfile mutation)
         run: bun add --no-save -d electron electron-builder

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { IncomingCall, VoiceParticipant, VoiceSettings } from '../types';
+import { getWsUrl } from '../lib/api';
 
 const RTC_CONFIG: RTCConfiguration = {
   iceServers: [
@@ -168,13 +169,12 @@ export function useRealtimeVoice({
   // Connect WebSocket once authenticated
   useEffect(() => {
     if (!uid) return;
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     let ws: WebSocket;
     let reconnectTimer: number | null = null;
     let disposed = false;
 
     const connect = () => {
-      ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+      ws = new WebSocket(getWsUrl());
       wsRef.current = ws;
 
       ws.onopen = () => {

@@ -25,11 +25,22 @@ const app = express();
 app.set('trust proxy', 1);
 
 // ---------------------------------------------------------------------------
-// Security Headers & Body Parsers
+// Security Headers, Desktop CORS & Body Parsers
 // ---------------------------------------------------------------------------
-app.use((_req, res, next) => {
+app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  const origin = String(req.headers.origin || '');
+  if (req.path.startsWith('/api/') && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-File-Name,X-File-Type,X-Nitro-Active');
+    res.setHeader('Vary', 'Origin');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+  }
   next();
 });
 

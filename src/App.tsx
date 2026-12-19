@@ -45,6 +45,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { auth, db, generateId, generateInviteCode, testConnection } from './lib/firebase';
+import { apiUrl } from './lib/api';
 import {
   ChannelCategory,
   ChannelDoc,
@@ -215,7 +216,7 @@ function DasmanApp() {
         // Verify Nitro expiry strictly via server clock
         if (pub.nitroActive && pub.nitroExpiresAt) {
           try {
-            const resp = await fetch('/api/nitro/status', {
+            const resp = await fetch(apiUrl('/api/nitro/status'), {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ expiresAtIso: pub.nitroExpiresAt }),

@@ -6,6 +6,7 @@ import { db, formatFirestoreDate } from '../lib/firebase';
 import { Language, PublicUser } from '../types';
 import { NitroBadge } from './DasmanLogo';
 import { t } from '../lib/i18n';
+import { apiUrl } from '../lib/api';
 
 interface NitroViewProps {
   currentUser: PublicUser;
@@ -21,7 +22,7 @@ export const NitroView: React.FC<NitroViewProps> = ({ currentUser, language, onU
   const [serverVerifiedActive, setServerVerifiedActive] = useState<boolean>(currentUser.nitroActive);
 
   useEffect(() => {
-    fetch('/api/nitro/status', {
+    fetch(apiUrl('/api/nitro/status'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ expiresAtIso: currentUser.nitroExpiresAt || null }),
@@ -39,7 +40,7 @@ export const NitroView: React.FC<NitroViewProps> = ({ currentUser, language, onU
     setBusy(true);
     setError('');
     try {
-      const resp = await fetch('/api/nitro/compute-activation', { method: 'POST' });
+      const resp = await fetch(apiUrl('/api/nitro/compute-activation'), { method: 'POST' });
       const data = await resp.json();
       if (!resp.ok || !data.activatedAtIso || !data.expiresAtIso) {
         throw new Error('Could not reach server time service.');

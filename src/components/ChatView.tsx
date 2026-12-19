@@ -12,6 +12,7 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
+import { apiUrl } from '../lib/api';
 import {
   Hash,
   Megaphone,
@@ -214,7 +215,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     try {
       const uploaded: MessageAttachment[] = [];
       for (const file of files.slice(0, 4)) {
-        const resp = await fetch('/api/upload', {
+        const resp = await fetch(apiUrl('/api/upload'), {
           method: 'POST',
           headers: {
             'Content-Type': file.type || 'application/octet-stream',
