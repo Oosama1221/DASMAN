@@ -1,0 +1,113 @@
+name: Build DASMAN Windows Installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag name (e.g. v1.0.0)"
+        required: false
+        default: "v1.0.0"
+      release_name:
+        description: "Release title"
+        required: false
+        default: "DASMAN Desktop v1.0.0"
+      prerelease:
+        description: "Mark release as pre-release"
+        type: boolean
+        required: false
+        default: false
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows EXE (Electron Builder)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install project dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Ensure Electron and Electron Builder are installed
+        run: npm install --no-save electron electron-builder
+
+      - name: Build web frontend (Vite)
+        run: npm run build
+
+      - name: Build Windows Installer (DASMAN-Setup.exe)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if (Test-Path "electron/icon.ico") {
+            Write-Host "Using custom icon: electron/icon.ico"
+            npx electron-builder --win nsis --x64 --publish never
+          } else {
+            Write-Host "No electron/icon.ico found; building with default Electron icon (add electron/icon.ico anytime for custom branding)."
+            Get-Content "electron-builder.yml" | Where-Object { $_ -notmatch "icon\.ico" } | Set-Content "electron-builder.ci.yml"
+            npx electron-builder --config electron-builder.ci.yml --win nsis --x64 --publish never
+          }
+
+      - name: Verify installer output
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "release/DASMAN-Setup.exe")) {
+            Write-Error "DASMAN-Setup.exe was not generated in release/."
+            Get-ChildItem -Path release -Recurse -ErrorAction SilentlyContinue
+            exit 1
+          }
+          Get-Item "release/DASMAN-Setup.exe" | Format-List Name, Length, FullName
+
+      - name: Upload installer as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DASMAN-Setup-Windows-x64
+          path: release/DASMAN-Setup.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Resolve release tag & title
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $tag = "${{ inputs.release_tag }}".Trim()
+            if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "v1.0.0" }
+            $title = "${{ inputs.release_name }}".Trim()
+            if ([string]::IsNullOrWhiteSpace($title)) { $title = "DASMAN Desktop $tag" }
+            $pre = "${{ inputs.prerelease }}"
+          } else {
+            $tag = "${{ github.ref_name }}"
+            $title = "DASMAN Desktop $tag"
+            $pre = "false"
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "title=$title" >> $env:GITHUB_OUTPUT
+          "prerelease=$pre" >> $env:GITHUB_OUTPUT
+
+      - name: Upload DASMAN-Setup.exe to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.title }}
+          body: |
+            ## DASMAN for Windows (64-bit)
+            Download **DASMAN-Setup.exe** below to install DASMAN on Windows 10 or Windows 11.
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          draft: false
+          files: |
+            release/DASMAN-Setup.exe
