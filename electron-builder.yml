@@ -1,0 +1,24 @@
+appId: com.dasman.desktop
+productName: DASMAN
+copyright: Copyright © 2026 DASMAN
+directories:
+  output: release
+files:
+  - dist/**/*
+  - electron/**/*
+  - package.json
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  icon: electron/icon.ico
+  artifactName: DASMAN-Setup.exe
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: DASMAN
+  installerIcon: electron/icon.ico
+  uninstallerIcon: electron/icon.ico

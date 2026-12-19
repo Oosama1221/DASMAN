@@ -1,11 +1,73 @@
-<div align="center">
+# DASMAN — منصة التواصل الصوتي والمجتمعات
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+تطبيق تواصل اجتماعي متكامل باسم **DASMAN** مستوحى من Discord، مبني باستخدام **React 19 + TypeScript + Tailwind CSS v4 + Express + WebSocket + WebRTC + Firebase (Auth & Firestore) + Electron**.
 
-  <h1>Built with AI Studio</h2>
+## أبرز المميزات
+- **هوية DASMAN** باللون الرمادي الداكن/الأسود والبنفسجي، مع دعم **الوضع الليلي والأبيض** واللغتين **العربية (RTL) والإنجليزية (LTR)**.
+- **بوابة تسجيل الدخول والتحقق الإجباري**:
+  - تسجيل الدخول / إنشاء حساب بالبريد وكلمة المرور أو **Google Sign-In**.
+  - التحقق الفوري من توفر اسم المستخدم (4–32 حرفًا: أحرف إنجليزية وأرقام و `_`).
+  - رمز تحقق حقيقي مكون من 6 أرقام يُرسل عبر **Resend** أو **SendGrid** (ينتهي خلال 5 دقائق، استخدام لمرة واحدة، بحد أقصى 5 محاولات، ومدة انتظار 60 ثانية لإعادة الإرسال).
+- **السيرفرات والرومات**: إنشاء/انضمام بكود الدعوة، رتب وألوان وصلاحيات، مشرفون، طرد وحظر، تصنيفات ورومات (كتابية، صوتية، إعلانات، خاصة، إدارة، حسب الرتب).
+- **الشات الفوري**: رسائل لحظية عبر Firestore، تعديل/حذف/رد/تثبيت، رفع صور وفيديوهات وملفات، إيموجي وتفاعلات، بحث، منشن، مؤشر الكتابة الآن، نظام الإبلاغ.
+- **الأصدقاء والرسائل الخاصة والمجموعات**: إضافة باليوزر، قبول/رفض، حظر/إبلاغ، مكالمات صوتية مباشرة، مجموعات.
+- **المكالمات الصوتية عبر WebRTC**: كتم المايك/السماعات، اختيار أجهزة الإدخال والإخراج، التحكم بصوت كل عضو، اختبار المايك المباشر، إزالة الضوضاء، حساسية التقاط الصوت، **Push to Talk**، حلقة خضراء أثناء التحدث، الكاميرا، ومشاركة الشاشة.
+- **DASMAN Nitro**: تفعيل مجاني لمدة 365 يومًا لأول مرة فقط مع حركة احتفالية، والتحقق من الصلاحية والأيام المتبقية عبر **ساعة الخادم**، شارة Nitro، أفاتار GIF وبانر متحرك، ألوان ملف شخصي، رفع ملفات حتى 50MB، وإيموجيات مخصصة.
+- **الإعدادات الكاملة (13 قسمًا)** مع حفظ فوري في Firestore.
+- **نسخة Windows عبر Electron Builder**: جاهزة لبناء `DASMAN-Setup.exe`.
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+---
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+## التشغيل المحلي
 
-</div>
+```bash
+npm install
+npm run dev
+```
+
+سيعمل الخادم (الواجهة + REST API + WebSocket Signaling) على:
+`http://localhost:3000`
+
+---
+
+## متغيرات البيئة (Secrets)
+
+انسخ `.env.example` إلى `.env` أو أضف القيم من لوحة الأسرار في الاستضافة:
+
+```env
+# لإرسال رسائل التحقق الحقيقية (أضف أحد المزوّدين)
+RESEND_API_KEY=your_resend_api_key
+RESEND_FROM_EMAIL="DASMAN <noreply@yourdomain.com>"
+
+# أو SendGrid
+SENDGRID_API_KEY=your_sendgrid_api_key
+SENDGRID_FROM_EMAIL="noreply@yourdomain.com"
+
+# مفتاح توقيع جلسات التحقق على الخادم (اختياري)
+AUTH_SIGNING_SECRET=change-this-to-a-long-random-string
+```
+
+> **ملاحظة**: لتفعيل التسجيل بالبريد وكلمة المرور بجانب Google، فعّل مزوّد **Email/Password** من **Firebase Console → Authentication → Sign-in method**.
+
+---
+
+## بناء نسخة Windows (`DASMAN-Setup.exe`)
+
+1. ثبّت حزم Electron:
+   ```bash
+   npm install -D electron electron-builder
+   ```
+2. ضع أيقونة التطبيق الرسمية بصيغة ICO في:
+   `electron/icon.ico`
+3. شغّل أمر البناء:
+   ```bash
+   npm run electron:build
+   ```
+4. سينتج المثبّت الحقيقي داخل:
+   `release/DASMAN-Setup.exe`
+5. بعد رفعه في نفس المسار على الخادم، سيقوم زر **Download for Windows** داخل التطبيق بتحميل الملف مباشرة.
+
+---
+
+## الأمان وقواعد Firestore
+تم تضمين ملف `firestore.rules` و`firebase-blueprint.json` مع فصل البيانات الحساسة (`users_private`) عن الملفات العامة (`users`)، ومنع إعادة تفعيل عرض Nitro المجاني لأكثر من مرة، وحصر التعديلات الحساسة بالمالكين والإداريين. يُنصح بمراجعة القواعد وتشديدها قبل الإطلاق العام على نطاق واسع.

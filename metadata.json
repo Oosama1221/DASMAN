@@ -1,0 +1,6 @@
+{
+  "name": "DASMAN",
+  "description": "منصة تواصل اجتماعي متكاملة مستوحاة من Discord مع سيرفرات، رومات كتابية وصوتية عبر WebRTC، رسائل فورية، أصدقاء، واشتراك DASMAN Nitro المجاني.",
+  "requestFramePermissions": ["microphone", "camera", "display-capture"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

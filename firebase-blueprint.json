@@ -1,0 +1,285 @@
+{
+  "entities": {
+    "PublicUser": {
+      "title": "Public User Profile",
+      "description": "Publicly visible profile fields for a DASMAN user without PII.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "username": { "type": "string", "minLength": 4, "maxLength": 32, "pattern": "^[a-zA-Z0-9_]+$" },
+        "usernameLower": { "type": "string", "minLength": 4, "maxLength": 32, "pattern": "^[a-z0-9_]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "tagId": { "type": "string", "maxLength": 16 },
+        "avatarUrl": { "type": "string", "maxLength": 1000 },
+        "bannerUrl": { "type": "string", "maxLength": 1000 },
+        "bannerColor": { "type": "string", "maxLength": 16 },
+        "accentColor": { "type": "string", "maxLength": 16 },
+        "bio": { "type": "string", "maxLength": 300 },
+        "status": { "type": "string", "enum": ["online", "idle", "dnd", "invisible"] },
+        "customStatus": { "type": "string", "maxLength": 120 },
+        "badges": { "type": "array" },
+        "nitroActive": { "type": "boolean" },
+        "nitroClaimed": { "type": "boolean" },
+        "nitroActivatedAt": { "type": "string", "maxLength": 64 },
+        "nitroExpiresAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "username", "usernameLower", "displayName", "tagId", "status", "nitroActive", "nitroClaimed", "createdAt"]
+    },
+    "PrivateUser": {
+      "title": "Private User Settings & PII",
+      "description": "Strictly owner-only PII and preferences.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "emailVerified": { "type": "boolean" },
+        "dob": { "type": "string", "maxLength": 20 },
+        "language": { "type": "string", "enum": ["ar", "en"] },
+        "theme": { "type": "string", "enum": ["dark", "light"] },
+        "privacy": { "type": "object" },
+        "notifications": { "type": "object" },
+        "voice": { "type": "object" },
+        "accessibility": { "type": "object" },
+        "keybinds": { "type": "object" },
+        "windows": { "type": "object" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "emailVerified", "language", "theme"]
+    },
+    "UsernameReservation": {
+      "title": "Username Reservation",
+      "description": "Ensures global uniqueness of DASMAN usernames.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "username": { "type": "string", "minLength": 4, "maxLength": 32, "pattern": "^[a-zA-Z0-9_]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "username", "createdAt"]
+    },
+    "Server": {
+      "title": "Server",
+      "description": "Community server containing channels, roles, and members.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 300 },
+        "iconUrl": { "type": "string", "maxLength": 1000 },
+        "bannerUrl": { "type": "string", "maxLength": 1000 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "inviteCode": { "type": "string", "maxLength": 32 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "ownerId", "inviteCode", "createdAt"]
+    },
+    "ServerMember": {
+      "title": "Server Member",
+      "description": "Membership record inside a server.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "nickname": { "type": "string", "maxLength": 64 },
+        "roleIds": { "type": "array" },
+        "isOwner": { "type": "boolean" },
+        "isAdmin": { "type": "boolean" },
+        "joinedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "roleIds", "isOwner", "isAdmin", "joinedAt"]
+    },
+    "Role": {
+      "title": "Server Role",
+      "description": "Role with color, hierarchy position, and permissions.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "color": { "type": "string", "maxLength": 16 },
+        "position": { "type": "number" },
+        "isDefault": { "type": "boolean" },
+        "permissions": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "color", "position", "permissions"]
+    },
+    "Category": {
+      "title": "Channel Category",
+      "description": "Collapsible group of channels inside a server.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "position": { "type": "number" }
+      },
+      "required": ["name", "position"]
+    },
+    "Channel": {
+      "title": "Channel",
+      "description": "Text, voice, announcement, private, staff, or role-gated channel.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "type": { "type": "string", "enum": ["text", "voice", "announcement", "private", "staff", "role"] },
+        "categoryId": { "type": "string", "maxLength": 128 },
+        "position": { "type": "number" },
+        "topic": { "type": "string", "maxLength": 240 },
+        "allowedRoleIds": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "type", "position", "allowedRoleIds", "createdAt"]
+    },
+    "Message": {
+      "title": "Chat Message",
+      "description": "Real-time message in a server channel or DM thread.",
+      "type": "object",
+      "properties": {
+        "channelId": { "type": "string", "maxLength": 128 },
+        "authorId": { "type": "string", "maxLength": 128 },
+        "content": { "type": "string", "maxLength": 4000 },
+        "attachments": { "type": "array" },
+        "replyToId": { "type": "string", "maxLength": 128 },
+        "replyPreview": { "type": "string", "maxLength": 240 },
+        "replyAuthorName": { "type": "string", "maxLength": 64 },
+        "pinned": { "type": "boolean" },
+        "reactions": { "type": "object" },
+        "mentions": { "type": "array" },
+        "editedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["authorId", "content", "pinned", "reactions", "createdAt"]
+    },
+    "Invite": {
+      "title": "Server Invite",
+      "description": "Lookup document mapping an invite code to a server.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "maxLength": 32 },
+        "serverId": { "type": "string", "maxLength": 128 },
+        "serverName": { "type": "string", "maxLength": 80 },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "uses": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["code", "serverId", "createdBy", "uses", "createdAt"]
+    },
+    "FriendRequest": {
+      "title": "Friend Request",
+      "description": "Pending, accepted, or declined friend relationship between two users.",
+      "type": "object",
+      "properties": {
+        "fromUid": { "type": "string", "maxLength": 128 },
+        "toUid": { "type": "string", "maxLength": 128 },
+        "participants": { "type": "array" },
+        "status": { "type": "string", "enum": ["pending", "accepted", "declined"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["fromUid", "toUid", "participants", "status", "createdAt"]
+    },
+    "DmThread": {
+      "title": "Direct or Group Message Thread",
+      "description": "Private 1-to-1 or group chat thread.",
+      "type": "object",
+      "properties": {
+        "participantIds": { "type": "array" },
+        "isGroup": { "type": "boolean" },
+        "name": { "type": "string", "maxLength": 80 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "lastMessagePreview": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["participantIds", "isGroup", "ownerId", "createdAt"]
+    },
+    "BlockRecord": {
+      "title": "User Block",
+      "description": "Tracks blocked users per blocker.",
+      "type": "object",
+      "properties": {
+        "blockerId": { "type": "string", "maxLength": 128 },
+        "blockedUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["blockerId", "blockedUid", "createdAt"]
+    },
+    "ReportRecord": {
+      "title": "Abuse Report",
+      "description": "User or message abuse report submitted for moderation.",
+      "type": "object",
+      "properties": {
+        "reporterId": { "type": "string", "maxLength": 128 },
+        "targetType": { "type": "string", "enum": ["user", "message", "server"] },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["reporterId", "targetType", "targetId", "reason", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/PublicUser" },
+      "description": "Public profile for each registered DASMAN user."
+    },
+    "/users_private/{userId}": {
+      "schema": { "$ref": "#/entities/PrivateUser" },
+      "description": "Owner-only PII and preferences."
+    },
+    "/usernames/{usernameLower}": {
+      "schema": { "$ref": "#/entities/UsernameReservation" },
+      "description": "Unique lowercase username reservation index."
+    },
+    "/servers/{serverId}": {
+      "schema": { "$ref": "#/entities/Server" },
+      "description": "DASMAN community servers."
+    },
+    "/servers/{serverId}/members/{memberId}": {
+      "schema": { "$ref": "#/entities/ServerMember" },
+      "description": "Server membership and assigned roles."
+    },
+    "/servers/{serverId}/roles/{roleId}": {
+      "schema": { "$ref": "#/entities/Role" },
+      "description": "Custom roles with colors and permissions."
+    },
+    "/servers/{serverId}/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/Category" },
+      "description": "Channel categories in a server."
+    },
+    "/servers/{serverId}/channels/{channelId}": {
+      "schema": { "$ref": "#/entities/Channel" },
+      "description": "Server channels (text, voice, announcement, private, staff, role)."
+    },
+    "/servers/{serverId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/Message" },
+      "description": "Channel messages inside a server."
+    },
+    "/servers/{serverId}/bans/{banUid}": {
+      "schema": { "$ref": "#/entities/BlockRecord" },
+      "description": "Banned user UIDs per server."
+    },
+    "/invites/{code}": {
+      "schema": { "$ref": "#/entities/Invite" },
+      "description": "Invite code mapping to server IDs."
+    },
+    "/friend_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/FriendRequest" },
+      "description": "Friend requests and accepted friendships."
+    },
+    "/dm_threads/{threadId}": {
+      "schema": { "$ref": "#/entities/DmThread" },
+      "description": "Private 1-to-1 and group DM conversations."
+    },
+    "/dm_threads/{threadId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/Message" },
+      "description": "Messages inside a DM or group chat thread."
+    },
+    "/blocks/{blockId}": {
+      "schema": { "$ref": "#/entities/BlockRecord" },
+      "description": "Personal user block list entries."
+    },
+    "/reports/{reportId}": {
+      "schema": { "$ref": "#/entities/ReportRecord" },
+      "description": "Submitted abuse and safety reports."
+    }
+  }
+}
