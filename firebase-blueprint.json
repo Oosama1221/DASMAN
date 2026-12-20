@@ -70,6 +70,7 @@
         "bannerUrl": { "type": "string", "maxLength": 1000 },
         "ownerId": { "type": "string", "maxLength": 128 },
         "inviteCode": { "type": "string", "maxLength": 32 },
+        "defaultPermissions": { "type": "object" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -85,6 +86,8 @@
         "roleIds": { "type": "array" },
         "isOwner": { "type": "boolean" },
         "isAdmin": { "type": "boolean" },
+        "highestRolePos": { "type": "number" },
+        "perms": { "type": "object" },
         "joinedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "roleIds", "isOwner", "isAdmin", "joinedAt"]
@@ -98,6 +101,7 @@
         "color": { "type": "string", "maxLength": 16 },
         "position": { "type": "number" },
         "isDefault": { "type": "boolean" },
+        "hoist": { "type": "boolean" },
         "permissions": { "type": "object" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
@@ -123,10 +127,26 @@
         "categoryId": { "type": "string", "maxLength": 128 },
         "position": { "type": "number" },
         "topic": { "type": "string", "maxLength": 240 },
+        "isPrivate": { "type": "boolean" },
         "allowedRoleIds": { "type": "array" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["name", "type", "position", "allowedRoleIds", "createdAt"]
+    },
+    "AuditLog": {
+      "title": "Server Audit Log",
+      "description": "Immutable record of administrative actions inside a server.",
+      "type": "object",
+      "properties": {
+        "actorId": { "type": "string", "maxLength": 128 },
+        "actorName": { "type": "string", "maxLength": 64 },
+        "action": { "type": "string", "maxLength": 80 },
+        "targetType": { "type": "string", "enum": ["server", "channel", "category", "role", "member", "invite", "ban"] },
+        "targetName": { "type": "string", "maxLength": 80 },
+        "details": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["actorId", "actorName", "action", "targetType", "targetName", "createdAt"]
     },
     "Message": {
       "title": "Chat Message",
@@ -256,6 +276,10 @@
     "/servers/{serverId}/bans/{banUid}": {
       "schema": { "$ref": "#/entities/BlockRecord" },
       "description": "Banned user UIDs per server."
+    },
+    "/servers/{serverId}/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable moderation and configuration audit logs."
     },
     "/invites/{code}": {
       "schema": { "$ref": "#/entities/Invite" },

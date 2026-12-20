@@ -242,6 +242,43 @@ app.get('/api/server-time', (_req: Request, res: Response) => {
   res.json({ nowIso: new Date().toISOString(), nowMs: Date.now() });
 });
 
+// STUN / TURN ICE configuration (keeps TURN credentials strictly server-side)
+app.get('/api/rtc-config', (_req: Request, res: Response) => {
+  const iceServers: Array<{ urls: string | string[]; username?: string; credential?: string }> = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:global.stun.twilio.com:3478' },
+  ];
+  let turnConfigured = false;
+
+  if (process.env.ICE_SERVERS_JSON && process.env.ICE_SERVERS_JSON.trim()) {
+    try {
+      const custom = JSON.parse(process.env.ICE_SERVERS_JSON);
+      if (Array.isArray(custom) && custom.length > 0) {
+        iceServers.push(...custom);
+        turnConfigured = custom.some((s) =>
+          String(Array.isArray(s.urls) ? s.urls.join(',') : s.urls || '').toLowerCase().includes('turn')
+        );
+      }
+    } catch {
+      console.warn('Invalid ICE_SERVERS_JSON env var; falling back to defaults.');
+    }
+  } else if (process.env.TURN_URL && process.env.TURN_URL.trim()) {
+    const turnUrls = process.env.TURN_URL.split(',').map((u) => u.trim()).filter(Boolean);
+    if (turnUrls.length > 0) {
+      iceServers.push({
+        urls: turnUrls,
+        ...(process.env.TURN_USERNAME ? { username: process.env.TURN_USERNAME.trim() } : {}),
+        ...(process.env.TURN_CREDENTIAL ? { credential: process.env.TURN_CREDENTIAL.trim() } : {}),
+      });
+      turnConfigured = true;
+    }
+  }
+
+  res.json({ iceServers, turnConfigured });
+});
+
 app.get('/api/auth/email-config-status', (_req: Request, res: Response) => {
   const provider = getEmailProvider();
   res.json({ configured: provider !== null, provider });
@@ -588,6 +625,7 @@ interface ClientMeta {
   voiceRoomId: string | null;
   muted: boolean;
   deafened: boolean;
+  serverMuted: boolean;
   cameraOn: boolean;
   screenSharing: boolean;
   speaking: boolean;
@@ -613,24 +651,25 @@ function broadcastAll(payload: Record<string, unknown>, excludeWs?: WebSocket) {
 }
 
 function getVoiceRoomParticipants(roomId: string) {
-  const list: Array<Record<string, unknown>> = [];
+  const byUid = new Map<string, Record<string, unknown>>();
   for (const meta of clients.values()) {
-    if (meta.voiceRoomId === roomId) {
-      list.push({
+    if (meta.voiceRoomId === roomId && meta.uid) {
+      byUid.set(meta.uid, {
         uid: meta.uid,
         displayName: meta.displayName,
         username: meta.username,
         avatarUrl: meta.avatarUrl,
         nitroActive: meta.nitroActive,
-        muted: meta.muted,
+        muted: meta.muted || meta.serverMuted,
         deafened: meta.deafened,
+        serverMuted: meta.serverMuted,
         cameraOn: meta.cameraOn,
         screenSharing: meta.screenSharing,
-        speaking: meta.speaking,
+        speaking: meta.speaking && !meta.muted && !meta.serverMuted,
       });
     }
   }
-  return list;
+  return Array.from(byUid.values());
 }
 
 function broadcastVoiceRoom(roomId: string, payload: Record<string, unknown>, excludeWs?: WebSocket) {
@@ -653,22 +692,31 @@ function getOnlinePresenceSnapshot(): Record<string, string> {
 }
 
 function getAllVoiceRoomsSummary(): Record<string, Array<Record<string, unknown>>> {
-  const rooms: Record<string, Array<Record<string, unknown>>> = {};
+  const roomSets = new Map<string, Map<string, Record<string, unknown>>>();
   for (const meta of clients.values()) {
-    if (!meta.voiceRoomId) continue;
-    if (!rooms[meta.voiceRoomId]) rooms[meta.voiceRoomId] = [];
-    rooms[meta.voiceRoomId].push({
+    if (!meta.voiceRoomId || !meta.uid) continue;
+    let map = roomSets.get(meta.voiceRoomId);
+    if (!map) {
+      map = new Map();
+      roomSets.set(meta.voiceRoomId, map);
+    }
+    map.set(meta.uid, {
       uid: meta.uid,
       displayName: meta.displayName,
       username: meta.username,
       avatarUrl: meta.avatarUrl,
       nitroActive: meta.nitroActive,
-      muted: meta.muted,
+      muted: meta.muted || meta.serverMuted,
       deafened: meta.deafened,
+      serverMuted: meta.serverMuted,
       cameraOn: meta.cameraOn,
       screenSharing: meta.screenSharing,
-      speaking: meta.speaking,
+      speaking: meta.speaking && !meta.muted && !meta.serverMuted,
     });
+  }
+  const rooms: Record<string, Array<Record<string, unknown>>> = {};
+  for (const [roomId, map] of roomSets.entries()) {
+    rooms[roomId] = Array.from(map.values());
   }
   return rooms;
 }
@@ -685,6 +733,7 @@ wss.on('connection', (ws: WebSocket) => {
     voiceRoomId: null,
     muted: false,
     deafened: false,
+    serverMuted: false,
     cameraOn: false,
     screenSharing: false,
     speaking: false,
@@ -727,6 +776,7 @@ wss.on('connection', (ws: WebSocket) => {
         presence: getOnlinePresenceSnapshot(),
         voiceRooms: getAllVoiceRoomsSummary(),
       });
+      sendJson(ws, { type: 'auth:ok', uid: meta.uid });
       broadcastAll({
         type: 'presence:update',
         uid: meta.uid,
@@ -780,6 +830,16 @@ wss.on('connection', (ws: WebSocket) => {
     if (type === 'voice:join') {
       const roomId = String(msg.roomId || '').slice(0, 200);
       if (!roomId) return;
+      // Remove any stale socket for the same uid in another/same room
+      for (const other of clients.values()) {
+        if (other !== meta && other.uid === meta.uid && other.voiceRoomId) {
+          const prevRoom = other.voiceRoomId;
+          other.voiceRoomId = null;
+          if (prevRoom !== roomId) {
+            broadcastVoiceRoom(prevRoom, { type: 'voice:peer-left', roomId: prevRoom, uid: meta.uid });
+          }
+        }
+      }
       if (meta.voiceRoomId && meta.voiceRoomId !== roomId) {
         const oldRoom = meta.voiceRoomId;
         meta.voiceRoomId = null;
@@ -788,8 +848,8 @@ wss.on('connection', (ws: WebSocket) => {
       meta.voiceRoomId = roomId;
       meta.muted = Boolean(msg.muted);
       meta.deafened = Boolean(msg.deafened);
-      meta.cameraOn = false;
-      meta.screenSharing = false;
+      meta.cameraOn = Boolean(msg.cameraOn);
+      meta.screenSharing = Boolean(msg.screenSharing);
       meta.speaking = false;
 
       const participants = getVoiceRoomParticipants(roomId);
@@ -805,8 +865,9 @@ wss.on('connection', (ws: WebSocket) => {
             username: meta.username,
             avatarUrl: meta.avatarUrl,
             nitroActive: meta.nitroActive,
-            muted: meta.muted,
+            muted: meta.muted || meta.serverMuted,
             deafened: meta.deafened,
+            serverMuted: meta.serverMuted,
             cameraOn: meta.cameraOn,
             screenSharing: meta.screenSharing,
             speaking: meta.speaking,
@@ -825,6 +886,7 @@ wss.on('connection', (ws: WebSocket) => {
       meta.cameraOn = false;
       meta.screenSharing = false;
       meta.speaking = false;
+      meta.serverMuted = false;
       broadcastVoiceRoom(oldRoom, { type: 'voice:peer-left', roomId: oldRoom, uid: meta.uid });
       broadcastAll({ type: 'voice:rooms-update', voiceRooms: getAllVoiceRoomsSummary() });
       return;
@@ -835,17 +897,68 @@ wss.on('connection', (ws: WebSocket) => {
       if (typeof msg.deafened === 'boolean') meta.deafened = msg.deafened;
       if (typeof msg.cameraOn === 'boolean') meta.cameraOn = msg.cameraOn;
       if (typeof msg.screenSharing === 'boolean') meta.screenSharing = msg.screenSharing;
-      if (typeof msg.speaking === 'boolean') meta.speaking = msg.speaking;
+      if (typeof msg.speaking === 'boolean') meta.speaking = msg.speaking && !meta.muted && !meta.serverMuted;
       broadcastVoiceRoom(meta.voiceRoomId, {
         type: 'voice:peer-state',
         roomId: meta.voiceRoomId,
         uid: meta.uid,
-        muted: meta.muted,
+        muted: meta.muted || meta.serverMuted,
         deafened: meta.deafened,
+        serverMuted: meta.serverMuted,
         cameraOn: meta.cameraOn,
         screenSharing: meta.screenSharing,
         speaking: meta.speaking,
       });
+      broadcastAll({ type: 'voice:rooms-update', voiceRooms: getAllVoiceRoomsSummary() });
+      return;
+    }
+
+    if (type === 'voice:admin-mute') {
+      const targetUid = String(msg.targetUid || '').slice(0, 128);
+      const roomId = String(msg.roomId || meta.voiceRoomId || '').slice(0, 200);
+      const mutedVal = Boolean(msg.muted);
+      const targetSet = userSockets.get(targetUid);
+      if (!targetSet || !roomId) return;
+      for (const targetWs of targetSet) {
+        const tm = clients.get(targetWs);
+        if (tm && tm.voiceRoomId === roomId) {
+          tm.serverMuted = mutedVal;
+          if (mutedVal) tm.speaking = false;
+          sendJson(targetWs, { type: 'voice:server-muted', roomId, muted: mutedVal, byUid: meta.uid });
+          broadcastVoiceRoom(roomId, {
+            type: 'voice:peer-state',
+            roomId,
+            uid: tm.uid,
+            muted: tm.muted || tm.serverMuted,
+            deafened: tm.deafened,
+            serverMuted: tm.serverMuted,
+            cameraOn: tm.cameraOn,
+            screenSharing: tm.screenSharing,
+            speaking: tm.speaking,
+          });
+        }
+      }
+      broadcastAll({ type: 'voice:rooms-update', voiceRooms: getAllVoiceRoomsSummary() });
+      return;
+    }
+
+    if (type === 'voice:admin-disconnect') {
+      const targetUid = String(msg.targetUid || '').slice(0, 128);
+      const roomId = String(msg.roomId || meta.voiceRoomId || '').slice(0, 200);
+      const targetSet = userSockets.get(targetUid);
+      if (!targetSet || !roomId) return;
+      for (const targetWs of targetSet) {
+        const tm = clients.get(targetWs);
+        if (tm && tm.voiceRoomId === roomId) {
+          tm.voiceRoomId = null;
+          tm.speaking = false;
+          tm.cameraOn = false;
+          tm.screenSharing = false;
+          tm.serverMuted = false;
+          sendJson(targetWs, { type: 'voice:force-disconnect', roomId, byUid: meta.uid });
+          broadcastVoiceRoom(roomId, { type: 'voice:peer-left', roomId, uid: tm.uid });
+        }
+      }
       broadcastAll({ type: 'voice:rooms-update', voiceRooms: getAllVoiceRoomsSummary() });
       return;
     }
@@ -870,7 +983,7 @@ wss.on('connection', (ws: WebSocket) => {
       return;
     }
 
-    if (type === 'call:ring' || type === 'call:decline' || type === 'call:accept') {
+    if (type === 'call:ring' || type === 'call:decline' || type === 'call:accept' || type === 'call:cancel') {
       const targetUid = String(msg.targetUid || '').slice(0, 128);
       const roomId = String(msg.roomId || '').slice(0, 200);
       const targetSet = userSockets.get(targetUid);
@@ -905,11 +1018,6 @@ wss.on('connection', (ws: WebSocket) => {
 
   ws.on('close', () => {
     clients.delete(ws);
-    if (meta.voiceRoomId) {
-      const oldRoom = meta.voiceRoomId;
-      broadcastVoiceRoom(oldRoom, { type: 'voice:peer-left', roomId: oldRoom, uid: meta.uid });
-      broadcastAll({ type: 'voice:rooms-update', voiceRooms: getAllVoiceRoomsSummary() });
-    }
     if (meta.uid) {
       const set = userSockets.get(meta.uid);
       if (set) {
@@ -919,6 +1027,21 @@ wss.on('connection', (ws: WebSocket) => {
           broadcastAll({ type: 'presence:update', uid: meta.uid, status: 'offline' });
         }
       }
+    }
+    if (meta.voiceRoomId) {
+      const oldRoom = meta.voiceRoomId;
+      // Only broadcast peer-left if no other socket for this uid is still in that room
+      let stillInRoom = false;
+      for (const other of clients.values()) {
+        if (other.uid === meta.uid && other.voiceRoomId === oldRoom) {
+          stillInRoom = true;
+          break;
+        }
+      }
+      if (!stillInRoom) {
+        broadcastVoiceRoom(oldRoom, { type: 'voice:peer-left', roomId: oldRoom, uid: meta.uid });
+      }
+      broadcastAll({ type: 'voice:rooms-update', voiceRooms: getAllVoiceRoomsSummary() });
     }
   });
 });

@@ -93,15 +93,58 @@ export interface PrivateUser {
 export interface RolePermissions {
   administrator: boolean;
   manageServer: boolean;
-  manageChannels: boolean;
   manageRoles: boolean;
+  manageChannels: boolean;
   manageMessages: boolean;
   kickMembers: boolean;
   banMembers: boolean;
   sendMessages: boolean;
+  viewChannels: boolean;
   connectVoice: boolean;
+  speak: boolean;
+  stream: boolean;
+  muteMembers: boolean;
+  createInvites: boolean;
   mentionEveryone: boolean;
 }
+
+export type PermissionKey = keyof RolePermissions;
+
+export const DEFAULT_EVERYONE_PERMISSIONS: RolePermissions = {
+  administrator: false,
+  manageServer: false,
+  manageRoles: false,
+  manageChannels: false,
+  manageMessages: false,
+  kickMembers: false,
+  banMembers: false,
+  sendMessages: true,
+  viewChannels: true,
+  connectVoice: true,
+  speak: true,
+  stream: true,
+  muteMembers: false,
+  createInvites: true,
+  mentionEveryone: false,
+};
+
+export const FULL_ADMIN_PERMISSIONS: RolePermissions = {
+  administrator: true,
+  manageServer: true,
+  manageRoles: true,
+  manageChannels: true,
+  manageMessages: true,
+  kickMembers: true,
+  banMembers: true,
+  sendMessages: true,
+  viewChannels: true,
+  connectVoice: true,
+  speak: true,
+  stream: true,
+  muteMembers: true,
+  createInvites: true,
+  mentionEveryone: true,
+};
 
 export interface ServerRole {
   id: string;
@@ -109,7 +152,9 @@ export interface ServerRole {
   color: string;
   position: number;
   isDefault?: boolean;
+  hoist?: boolean;
   permissions: RolePermissions;
+  createdAt?: unknown;
 }
 
 export interface ServerDoc {
@@ -120,6 +165,7 @@ export interface ServerDoc {
   bannerUrl?: string;
   ownerId: string;
   inviteCode: string;
+  defaultPermissions?: Partial<RolePermissions>;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -130,7 +176,20 @@ export interface ServerMember {
   roleIds: string[];
   isOwner: boolean;
   isAdmin: boolean;
+  highestRolePos?: number;
+  perms?: Partial<RolePermissions>;
   joinedAt?: unknown;
+}
+
+export interface ServerAuditLog {
+  id: string;
+  actorId: string;
+  actorName: string;
+  action: string;
+  targetType: 'server' | 'channel' | 'category' | 'role' | 'member' | 'invite' | 'ban';
+  targetName: string;
+  details?: string;
+  createdAt?: unknown;
 }
 
 export interface ChannelCategory {
@@ -146,6 +205,7 @@ export interface ChannelDoc {
   categoryId?: string;
   position: number;
   topic?: string;
+  isPrivate?: boolean;
   allowedRoleIds: string[];
   createdAt?: unknown;
 }
@@ -195,6 +255,14 @@ export interface DmThreadDoc {
   updatedAt?: unknown;
 }
 
+export type VoiceConnectionState =
+  | 'idle'
+  | 'connecting'
+  | 'connected'
+  | 'reconnecting'
+  | 'disconnected'
+  | 'failed';
+
 export interface VoiceParticipant {
   uid: string;
   displayName: string;
@@ -203,6 +271,7 @@ export interface VoiceParticipant {
   nitroActive?: boolean;
   muted: boolean;
   deafened: boolean;
+  serverMuted?: boolean;
   cameraOn: boolean;
   screenSharing: boolean;
   speaking: boolean;
@@ -213,6 +282,11 @@ export interface IncomingCall {
   fromName: string;
   fromAvatar?: string;
   roomId: string;
+}
+
+export interface CallStatusBanner {
+  type: 'calling' | 'declined' | 'ended';
+  targetName: string;
 }
 
 export const DEFAULT_PRIVATE_PREFS = {

@@ -111,43 +111,53 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   const formatAuthError = (err: unknown): string => {
     const code = (err as { code?: string })?.code || '';
     const rawMsg = err instanceof Error ? err.message : String(err || '');
+    const codeSuffix = code ? ` [${code}]` : '';
     if (code === 'auth/invalid-action-code' || rawMsg.includes('The requested action is invalid')) {
       return language === 'ar'
-        ? 'انتهت صلاحية رابط التحقق أو أن تطبيق سطح المكتب يحتاج الاتصال عبر http://localhost. تأكد من تحديث التطبيق وإضافة localhost في Firebase Authorized Domains، ثم أعد المحاولة.'
-        : 'The auth action is invalid or expired. Ensure you are running the latest DASMAN desktop build (served via http://localhost) and that localhost is listed in Firebase Authorized Domains.';
+        ? `العملية غير صالحة أو انتهت صلاحيتها${codeSuffix}. تأكد من تشغيل أحدث نسخة من DASMAN Desktop عبر http://localhost ووجود localhost في Firebase Authorized Domains.`
+        : `The requested auth action is invalid or expired${codeSuffix}. Ensure you are running the latest DASMAN desktop build via http://localhost and localhost is in Firebase Authorized Domains.`;
     }
     if (code === 'auth/unauthorized-domain') {
       return language === 'ar'
-        ? 'النطاق غير مصرح به في Firebase Console → Authentication → Settings → Authorized domains. أضف localhost ثم أعد المحاولة.'
-        : 'This domain is not authorized in Firebase Console → Authentication → Settings → Authorized domains. Add localhost and retry.';
+        ? `النطاق غير مصرح به في Firebase Console → Authentication → Settings → Authorized domains${codeSuffix}.`
+        : `This domain is not authorized in Firebase Console → Authentication → Settings → Authorized domains${codeSuffix}.`;
     }
     if (code === 'auth/operation-not-supported-in-this-environment') {
       return language === 'ar'
-        ? 'بيئة التشغيل الحالية لا تدعم هذه الطريقة. تأكد من تشغيل أحدث نسخة من DASMAN Desktop.'
-        : 'This environment does not support this sign-in method. Please run the updated DASMAN Desktop build.';
+        ? `بيئة التشغيل الحالية لا تدعم هذه الطريقة${codeSuffix}.`
+        : `This environment does not support this sign-in method${codeSuffix}.`;
     }
     if (code === 'auth/popup-blocked') {
       return language === 'ar'
-        ? 'تم حظر نافذة تسجيل الدخول. اسمح بفتح النوافذ المنبثقة ثم أعد المحاولة.'
-        : 'Sign-in popup was blocked. Please allow popups and try again.';
+        ? `تم حظر نافذة تسجيل الدخول${codeSuffix}. اسمح بالنوافذ المنبثقة ثم أعد المحاولة.`
+        : `Sign-in popup was blocked${codeSuffix}. Please allow popups and try again.`;
     }
     if (code === 'auth/operation-not-allowed') {
       return language === 'ar'
-        ? 'مزوّد البريد وكلمة المرور غير مفعل بعد في Firebase Console. استخدم Google Sign-In أو فعّل Email/Password من Firebase Auth.'
-        : 'Email/Password sign-in is not enabled yet in Firebase Console. Use Google Sign-In or enable Email/Password in Firebase Auth.';
+        ? `مزوّد البريد وكلمة المرور غير مفعل بعد في Firebase Console${codeSuffix}. استخدم Google Sign-In أو فعّل Email/Password من Firebase Auth.`
+        : `Email/Password sign-in is not enabled yet in Firebase Console${codeSuffix}. Use Google Sign-In or enable Email/Password in Firebase Auth.`;
     }
     if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
-      return language === 'ar' ? 'البريد الإلكتروني أو كلمة المرور غير صحيحة.' : 'Invalid email or password.';
+      return language === 'ar'
+        ? `البريد الإلكتروني أو كلمة المرور غير صحيحة${codeSuffix}.`
+        : `Invalid email or password${codeSuffix}.`;
     }
     if (code === 'auth/email-already-in-use') {
-      return language === 'ar' ? 'هذا البريد الإلكتروني مسجل مسبقًا.' : 'This email is already registered.';
+      return language === 'ar'
+        ? `هذا البريد الإلكتروني مسجل مسبقًا${codeSuffix}.`
+        : `This email is already registered${codeSuffix}.`;
+    }
+    if (code === 'auth/too-many-requests') {
+      return language === 'ar'
+        ? `محاولات كثيرة متتالية. انتظر قليلًا ثم أعد المحاولة${codeSuffix}.`
+        : `Too many requests. Please wait and try again${codeSuffix}.`;
     }
     if (code === 'auth/network-request-failed' || rawMsg.includes('Failed to fetch')) {
       return language === 'ar'
-        ? 'تعذر الاتصال بخادم DASMAN. تحقق من اتصال الإنترنت أو اضبط رابط الخادم من زر إعدادات الخادم أسفل الشاشة.'
-        : 'Unable to reach the DASMAN server. Check your internet connection or verify the Server URL below.';
+        ? `تعذر الاتصال بخادم DASMAN أو Firebase${codeSuffix}. تحقق من الإنترنت أو اضبط رابط الخادم من زر إعداد الخادم.`
+        : `Unable to reach DASMAN or Firebase${codeSuffix}. Check your connection or verify the Server URL.`;
     }
-    return rawMsg || (language === 'ar' ? 'حدث خطأ غير متوقع.' : 'Unexpected authentication error.');
+    return rawMsg ? `${rawMsg}${code && !rawMsg.includes(code) ? codeSuffix : ''}` : (language === 'ar' ? 'حدث خطأ غير متوقع.' : 'Unexpected authentication error.');
   };
 
   // Real-time username validation against Firestore reservation index
@@ -447,7 +457,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
       });
       onProfileCompleted();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not complete profile setup.');
+      setError(formatAuthError(err));
     } finally {
       setBusy(false);
     }
@@ -512,67 +522,43 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   const BackIcon = language === 'ar' ? ArrowRight : ArrowLeft;
 
   return (
-    <div className="min-h-screen w-full bg-[#0E0F12] text-zinc-100 grid lg:grid-cols-12 relative overflow-hidden">
-      {/* Atmospheric Hero Artwork Panel (Desktop) */}
-      <div className="hidden lg:flex lg:col-span-6 relative flex-col justify-between p-12 overflow-hidden border-e border-zinc-800/80">
-        <img
-          src="/src/assets/images/dasman_hero_auth_1797695665052.jpg"
-          alt="DASMAN Architecture"
-          referrerPolicy="no-referrer"
-          className="absolute inset-0 w-full h-full object-cover opacity-80"
-        />
-        <div className="absolute inset-0 bg-gradient-to-t from-[#0E0F12] via-[#0E0F12]/45 to-violet-950/35" />
+    <div className="min-h-screen w-full bg-[#090A0D] text-zinc-100 flex flex-col items-center justify-center p-4 sm:p-6 relative overflow-y-auto">
+      {/* Ambient Background Artwork */}
+      <img
+        src="/src/assets/images/dasman_hero_auth_1797695665052.jpg"
+        alt=""
+        aria-hidden="true"
+        referrerPolicy="no-referrer"
+        className="fixed inset-0 w-full h-full object-cover opacity-25 pointer-events-none select-none"
+      />
+      <div className="fixed inset-0 bg-gradient-to-br from-[#090A0D]/95 via-[#0E0F14]/88 to-violet-950/55 pointer-events-none" />
+      <div className="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[560px] h-[560px] rounded-full bg-violet-700/15 blur-3xl pointer-events-none" />
 
-        <div className="relative z-10 flex items-center gap-3">
-          <DasmanLogo size={44} />
-          <span className="font-display text-2xl font-extrabold tracking-[0.14em] text-white">DASMAN</span>
-        </div>
-
-        <div className="relative z-10 max-w-lg space-y-5">
-          <h1 className="font-display text-4xl font-bold leading-tight text-white [text-wrap:balance]">
-            {language === 'ar'
-              ? 'مساحتك الصوتية والاجتماعية المتكاملة بدون قيود'
-              : 'Your unified space for voice, teams, and real-time chat'}
-          </h1>
-          <p className="text-zinc-300 text-base leading-relaxed">
-            {language === 'ar'
-              ? 'سيرفرات مخصصة، رومات صوتية فورية عبر WebRTC، رسائل مشفرة، ومزايا DASMAN Nitro المجانية لمدة سنة كاملة.'
-              : 'Custom servers, WebRTC voice rooms, live screen sharing, friends, and one full free year of DASMAN Nitro.'}
-          </p>
-          <div className="flex items-center gap-4 pt-2 text-xs text-zinc-400">
-            <span>WebRTC Voice</span>
-            <span aria-hidden="true">·</span>
-            <span>Real-time Firestore</span>
-            <span aria-hidden="true">·</span>
-            <span>Windows & Web</span>
-          </div>
-        </div>
-      </div>
-
-      {/* Form Panel */}
-      <div className="lg:col-span-6 flex flex-col justify-center items-center p-6 sm:p-10 relative">
-        <div className="absolute top-6 end-6 flex items-center gap-2">
-          {isElectronApp() && (
-            <button
-              type="button"
-              onClick={() => setServerConfigOpen((v) => !v)}
-              className="px-3 py-1.5 rounded-lg bg-[#1A1B22] hover:bg-[#242631] border border-zinc-800 text-xs font-medium text-zinc-300 transition-colors whitespace-nowrap"
-            >
-              {language === 'ar' ? 'إعداد الخادم' : 'Server URL'}
-            </button>
-          )}
+      {/* Top Corner Controls */}
+      <div className="fixed top-5 end-5 z-20 flex items-center gap-2">
+        {isElectronApp() && (
           <button
             type="button"
-            onClick={onToggleLanguage}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1A1B22] hover:bg-[#242631] border border-zinc-800 text-xs font-medium text-zinc-300 transition-colors whitespace-nowrap"
+            onClick={() => setServerConfigOpen((v) => !v)}
+            className="px-3 py-1.5 rounded-lg bg-[#16171E]/90 hover:bg-[#232530] border border-zinc-800 text-xs font-medium text-zinc-300 transition-colors whitespace-nowrap backdrop-blur-sm"
           >
-            <Globe className="w-3.5 h-3.5 text-violet-400" />
-            <span>{language === 'ar' ? 'English' : 'العربية'}</span>
+            {language === 'ar' ? 'إعداد الخادم' : 'Server URL'}
           </button>
-        </div>
+        )}
+        <button
+          type="button"
+          onClick={onToggleLanguage}
+          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#16171E]/90 hover:bg-[#232530] border border-zinc-800 text-xs font-medium text-zinc-300 transition-colors whitespace-nowrap backdrop-blur-sm"
+        >
+          <Globe className="w-3.5 h-3.5 text-violet-400" />
+          <span>{language === 'ar' ? 'English' : 'العربية'}</span>
+        </button>
+      </div>
 
+      {/* Centered Auth Card */}
+      <div className="relative z-10 w-full max-w-[460px] my-auto space-y-4">
         {isElectronApp() && serverConfigOpen && (
-          <div className="w-full max-w-md mb-4 p-4 rounded-xl bg-[#16171E] border border-zinc-800 space-y-2.5 text-xs">
+          <div className="w-full p-4 rounded-2xl bg-[#16171E]/95 border border-zinc-800 space-y-2.5 text-xs backdrop-blur-md shadow-xl">
             <div className="font-semibold text-zinc-200">
               {language === 'ar' ? 'رابط خادم DASMAN الخلفي (لإرسال رموز التحقق والصوت)' : 'DASMAN Backend Server URL'}
             </div>
@@ -606,14 +592,17 @@ export const AuthGate: React.FC<AuthGateProps> = ({
           </div>
         )}
 
-        <div className="w-full max-w-md space-y-6 animate-panel-in">
-          <div className="flex lg:hidden items-center gap-3 justify-center mb-2">
-            <DasmanLogo size={40} />
-            <span className="font-display text-2xl font-extrabold tracking-[0.14em] text-white">DASMAN</span>
+        <div className="w-full rounded-2xl bg-[#121318]/92 border border-zinc-800/90 shadow-2xl shadow-black/60 backdrop-blur-md p-7 sm:p-8 space-y-5 animate-panel-in">
+          {/* Official DASMAN Logo Centered at Top */}
+          <div className="flex flex-col items-center gap-2.5 text-center pb-1">
+            <div className="p-2 rounded-2xl bg-violet-600/15 border border-violet-500/30 shadow-lg shadow-violet-950/50">
+              <DasmanLogo size={52} />
+            </div>
+            <span className="font-display text-2xl font-extrabold tracking-[0.16em] text-white">DASMAN</span>
           </div>
 
-          <div className="space-y-1.5 text-center">
-            <h2 className="font-display text-2xl font-bold text-white">
+          <div className="space-y-1 text-center">
+            <h2 className="font-display text-xl font-bold text-white">
               {mode === 'login' && t(language, 'loginTitle')}
               {mode === 'register' && t(language, 'registerTitle')}
               {mode === 'forgot' && t(language, 'forgotTitle')}
@@ -704,7 +693,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
 
               <div className="relative py-2">
                 <div className="border-t border-zinc-800" />
-                <span className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 bg-[#0E0F12] px-3 text-xs text-zinc-500">
+                <span className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 bg-[#121318] px-3 text-xs text-zinc-500">
                   {language === 'ar' ? 'أو' : 'OR'}
                 </span>
               </div>

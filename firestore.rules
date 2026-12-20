@@ -36,6 +36,10 @@ service cloud.firestore {
         get(/databases/$(database)/documents/servers/$(serverId)).data.ownerId == request.auth.uid;
     }
 
+    function getMemberData(serverId) {
+      return get(/databases/$(database)/documents/servers/$(serverId)/members/$(request.auth.uid)).data;
+    }
+
     function isServerMember(serverId) {
       return isSignedIn() && (
         exists(/databases/$(database)/documents/servers/$(serverId)/members/$(request.auth.uid)) ||
@@ -46,9 +50,46 @@ service cloud.firestore {
     function isServerAdminOrOwner(serverId) {
       return isServerOwner(serverId) || (
         isSignedIn() &&
-        exists(/databases/$(database)/documents/servers/$(serverId)/members/$(request.auth.uid)) &&
-        get(/databases/$(database)/documents/servers/$(serverId)/members/$(request.auth.uid)).data.isAdmin == true
+        exists(/databases/$(database)/documents/servers/$(serverId)/members/$(request.auth.uid)) && (
+          getMemberData(serverId).isAdmin == true ||
+          ('perms' in getMemberData(serverId) &&
+            getMemberData(serverId).perms is map &&
+            'administrator' in getMemberData(serverId).perms &&
+            getMemberData(serverId).perms.administrator == true)
+        )
       );
+    }
+
+    function memberHasPerm(serverId, permKey) {
+      return isServerOwner(serverId) || (
+        isSignedIn() &&
+        exists(/databases/$(database)/documents/servers/$(serverId)/members/$(request.auth.uid)) && (
+          getMemberData(serverId).isAdmin == true ||
+          ('perms' in getMemberData(serverId) &&
+            getMemberData(serverId).perms is map && (
+              ('administrator' in getMemberData(serverId).perms && getMemberData(serverId).perms.administrator == true) ||
+              (permKey in getMemberData(serverId).perms && getMemberData(serverId).perms[permKey] == true)
+            ))
+        )
+      );
+    }
+
+    function actorHighestPos(serverId) {
+      return isServerOwner(serverId)
+        ? 9999
+        : (
+            exists(/databases/$(database)/documents/servers/$(serverId)/members/$(request.auth.uid)) &&
+            'highestRolePos' in getMemberData(serverId) &&
+            getMemberData(serverId).highestRolePos is number
+              ? getMemberData(serverId).highestRolePos
+              : (isServerAdminOrOwner(serverId) ? 9000 : 0)
+          );
+    }
+
+    function targetHighestPos(memberData) {
+      return ('highestRolePos' in memberData && memberData.highestRolePos is number)
+        ? memberData.highestRolePos
+        : (memberData.isOwner == true ? 9999 : (memberData.isAdmin == true ? 9000 : 0));
     }
 
     // -----------------------------------------------------------------------
@@ -91,22 +132,27 @@ service cloud.firestore {
         data.inviteCode is string && data.inviteCode.size() >= 4 && data.inviteCode.size() <= 32 &&
         isOptString(data, 'description', 300) &&
         isOptString(data, 'iconUrl', 1000) &&
-        isOptString(data, 'bannerUrl', 1000);
+        isOptString(data, 'bannerUrl', 1000) &&
+        (!('defaultPermissions' in data) || data.defaultPermissions is map);
     }
 
     function isValidMember(data) {
       return data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
-        data.roleIds is list && data.roleIds.size() <= 20 &&
+        data.roleIds is list && data.roleIds.size() <= 25 &&
         data.isOwner is bool &&
         data.isAdmin is bool &&
-        isOptString(data, 'nickname', 64);
+        isOptString(data, 'nickname', 64) &&
+        (!('highestRolePos' in data) || data.highestRolePos is number) &&
+        (!('perms' in data) || data.perms is map);
     }
 
     function isValidRole(data) {
       return data.name is string && data.name.size() >= 1 && data.name.size() <= 48 &&
         data.color is string && data.color.size() <= 16 &&
         data.position is number &&
-        data.permissions is map;
+        data.permissions is map &&
+        (!('hoist' in data) || data.hoist is bool) &&
+        (!('isDefault' in data) || data.isDefault is bool);
     }
 
     function isValidCategory(data) {
@@ -118,9 +164,19 @@ service cloud.firestore {
       return data.name is string && data.name.size() >= 1 && data.name.size() <= 64 &&
         data.type in ['text', 'voice', 'announcement', 'private', 'staff', 'role'] &&
         data.position is number &&
-        data.allowedRoleIds is list && data.allowedRoleIds.size() <= 20 &&
+        data.allowedRoleIds is list && data.allowedRoleIds.size() <= 25 &&
         isOptString(data, 'categoryId', 128) &&
-        isOptString(data, 'topic', 240);
+        isOptString(data, 'topic', 300) &&
+        (!('isPrivate' in data) || data.isPrivate is bool);
+    }
+
+    function isValidAuditLog(data) {
+      return data.actorId is string && data.actorId == request.auth.uid &&
+        data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 64 &&
+        data.action is string && data.action.size() >= 1 && data.action.size() <= 80 &&
+        data.targetType in ['server', 'channel', 'category', 'role', 'member', 'invite', 'ban'] &&
+        data.targetName is string && data.targetName.size() <= 80 &&
+        isOptString(data, 'details', 240);
     }
 
     function isValidMessage(data) {
@@ -214,19 +270,27 @@ service cloud.firestore {
     // -----------------------------------------------------------------------
     match /invites/{code} {
       allow get: if isSignedIn() && isValidId(code);
-      allow list: if isSignedIn() && resource.data.createdBy == request.auth.uid;
+      allow list: if isSignedIn() && (
+        resource.data.createdBy == request.auth.uid ||
+        memberHasPerm(resource.data.serverId, 'manageServer')
+      );
       allow create: if isSignedIn() && isValidId(code) && isValidInvite(incoming()) &&
         incoming().createdBy == request.auth.uid &&
-        incoming().createdAt == request.time;
+        incoming().createdAt == request.time &&
+        (isServerOwner(incoming().serverId) || memberHasPerm(incoming().serverId, 'createInvites'));
       allow update: if isSignedIn() && isValidId(code) && isValidInvite(incoming()) &&
         incoming().code == existing().code &&
         incoming().serverId == existing().serverId &&
+        incoming().uses == existing().uses + 1 &&
         incoming().diff(existing()).affectedKeys().hasOnly(['uses']);
-      allow delete: if isSignedIn() && (existing().createdBy == request.auth.uid || isServerOwner(existing().serverId));
+      allow delete: if isSignedIn() && (
+        existing().createdBy == request.auth.uid ||
+        memberHasPerm(existing().serverId, 'manageServer')
+      );
     }
 
     // -----------------------------------------------------------------------
-    // Servers & Subcollections
+    // Servers & Subcollections (Full RBAC + Role Hierarchy + Audit Logs)
     // -----------------------------------------------------------------------
     match /servers/{serverId} {
       allow get: if isSignedIn() && isValidId(serverId);
@@ -235,10 +299,22 @@ service cloud.firestore {
         incoming().ownerId == request.auth.uid &&
         incoming().createdAt == request.time;
       allow update: if isSignedIn() && isValidId(serverId) && isValidServer(incoming()) &&
-        isServerAdminOrOwner(serverId) &&
-        incoming().ownerId == existing().ownerId &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'iconUrl', 'bannerUrl', 'inviteCode', 'updatedAt']);
+        incoming().createdAt == existing().createdAt && (
+          // Standard server settings edit (manageServer / admin / owner)
+          (memberHasPerm(serverId, 'manageServer') &&
+            incoming().ownerId == existing().ownerId &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'description', 'iconUrl', 'bannerUrl', 'inviteCode', 'defaultPermissions', 'updatedAt'
+            ])) ||
+          // manageRoles may update @everyone defaultPermissions
+          (memberHasPerm(serverId, 'manageRoles') &&
+            incoming().ownerId == existing().ownerId &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['defaultPermissions', 'updatedAt'])) ||
+          // Safe Ownership Transfer strictly by current Owner to another member
+          (existing().ownerId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['ownerId', 'updatedAt']) &&
+            exists(/databases/$(database)/documents/servers/$(serverId)/members/$(incoming().ownerId)))
+        );
       allow delete: if isSignedIn() && isValidId(serverId) && existing().ownerId == request.auth.uid;
 
       match /members/{memberId} {
@@ -246,53 +322,97 @@ service cloud.firestore {
         allow list: if isServerMember(serverId);
         allow create: if isSignedIn() && isValidId(memberId) && isValidMember(incoming()) &&
           !exists(/databases/$(database)/documents/servers/$(serverId)/bans/$(memberId)) && (
+            // Self-join as normal non-admin member (or owner initializing own record)
             (memberId == request.auth.uid && incoming().uid == request.auth.uid &&
-              (isServerOwner(serverId) || (incoming().isOwner == false && incoming().isAdmin == false))) ||
+              (isServerOwner(serverId) || (incoming().isOwner == false && incoming().isAdmin == false && (!('highestRolePos' in incoming()) || incoming().highestRolePos == 0)))) ||
             isServerAdminOrOwner(serverId)
           );
         allow update: if isSignedIn() && isValidId(memberId) && isValidMember(incoming()) &&
-          incoming().uid == existing().uid &&
-          incoming().isOwner == existing().isOwner && (
-            isServerAdminOrOwner(serverId) ||
-            (memberId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['nickname']))
+          incoming().uid == existing().uid && (
+            // Owner can update any member, including ownership transfer flags
+            isServerOwner(serverId) ||
+            // Member with manageRoles / admin can update ONLY members strictly lower in role hierarchy
+            (memberHasPerm(serverId, 'manageRoles') &&
+              existing().isOwner == false &&
+              incoming().isOwner == false &&
+              targetHighestPos(existing()) < actorHighestPos(serverId) &&
+              targetHighestPos(incoming()) < actorHighestPos(serverId) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['roleIds', 'nickname', 'highestRolePos', 'perms', 'isAdmin']) &&
+              incoming().isAdmin == existing().isAdmin &&
+              (isServerAdminOrOwner(serverId) ||
+                !('perms' in incoming()) ||
+                !('administrator' in incoming().perms) ||
+                incoming().perms.administrator == false)) ||
+            // Self nickname update
+            (memberId == request.auth.uid &&
+              incoming().isOwner == existing().isOwner &&
+              incoming().isAdmin == existing().isAdmin &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['nickname']))
           );
         allow delete: if isSignedIn() && isValidId(memberId) && (
+          // Self leave (owner must transfer ownership or delete server)
           (memberId == request.auth.uid && !isServerOwner(serverId)) ||
-          (isServerAdminOrOwner(serverId) && existing().isOwner == false)
+          // Kick / Ban removal respecting hierarchy
+          ((memberHasPerm(serverId, 'kickMembers') || memberHasPerm(serverId, 'banMembers')) &&
+            existing().isOwner == false &&
+            targetHighestPos(existing()) < actorHighestPos(serverId))
         );
       }
 
       match /bans/{banUid} {
-        allow get: if isSignedIn() && isValidId(banUid) && (banUid == request.auth.uid || isServerAdminOrOwner(serverId));
-        allow list: if isServerAdminOrOwner(serverId);
-        allow create: if isSignedIn() && isValidId(banUid) && isServerAdminOrOwner(serverId) &&
+        allow get: if isSignedIn() && isValidId(banUid) && (banUid == request.auth.uid || memberHasPerm(serverId, 'banMembers'));
+        allow list: if memberHasPerm(serverId, 'banMembers');
+        allow create: if isSignedIn() && isValidId(banUid) && memberHasPerm(serverId, 'banMembers') &&
           incoming().blockerId == request.auth.uid && incoming().blockedUid == banUid;
-        allow delete: if isSignedIn() && isValidId(banUid) && isServerAdminOrOwner(serverId);
+        allow delete: if isSignedIn() && isValidId(banUid) && memberHasPerm(serverId, 'banMembers');
         allow update: if false;
       }
 
       match /roles/{roleId} {
         allow get: if isServerMember(serverId) && isValidId(roleId);
         allow list: if isServerMember(serverId);
-        allow create: if isSignedIn() && isValidId(roleId) && isServerAdminOrOwner(serverId) && isValidRole(incoming());
-        allow update: if isSignedIn() && isValidId(roleId) && isServerAdminOrOwner(serverId) && isValidRole(incoming());
-        allow delete: if isSignedIn() && isValidId(roleId) && isServerAdminOrOwner(serverId);
+        allow create: if isSignedIn() && isValidId(roleId) && memberHasPerm(serverId, 'manageRoles') &&
+          isValidRole(incoming()) &&
+          (isServerOwner(serverId) || incoming().position < actorHighestPos(serverId));
+        allow update: if isSignedIn() && isValidId(roleId) && memberHasPerm(serverId, 'manageRoles') &&
+          isValidRole(incoming()) &&
+          (isServerOwner(serverId) || (existing().position < actorHighestPos(serverId) && incoming().position < actorHighestPos(serverId)));
+        allow delete: if isSignedIn() && isValidId(roleId) && memberHasPerm(serverId, 'manageRoles') &&
+          (isServerOwner(serverId) || existing().position < actorHighestPos(serverId));
       }
 
       match /categories/{categoryId} {
         allow get: if isServerMember(serverId) && isValidId(categoryId);
         allow list: if isServerMember(serverId);
-        allow create: if isSignedIn() && isValidId(categoryId) && isServerAdminOrOwner(serverId) && isValidCategory(incoming());
-        allow update: if isSignedIn() && isValidId(categoryId) && isServerAdminOrOwner(serverId) && isValidCategory(incoming());
-        allow delete: if isSignedIn() && isValidId(categoryId) && isServerAdminOrOwner(serverId);
+        allow create: if isSignedIn() && isValidId(categoryId) && memberHasPerm(serverId, 'manageChannels') && isValidCategory(incoming());
+        allow update: if isSignedIn() && isValidId(categoryId) && memberHasPerm(serverId, 'manageChannels') && isValidCategory(incoming());
+        allow delete: if isSignedIn() && isValidId(categoryId) && memberHasPerm(serverId, 'manageChannels');
       }
 
       match /channels/{channelId} {
         allow get: if isServerMember(serverId) && isValidId(channelId);
         allow list: if isServerMember(serverId);
-        allow create: if isSignedIn() && isValidId(channelId) && isServerAdminOrOwner(serverId) && isValidChannel(incoming());
-        allow update: if isSignedIn() && isValidId(channelId) && isServerAdminOrOwner(serverId) && isValidChannel(incoming());
-        allow delete: if isSignedIn() && isValidId(channelId) && isServerAdminOrOwner(serverId);
+        allow create: if isSignedIn() && isValidId(channelId) && memberHasPerm(serverId, 'manageChannels') && isValidChannel(incoming());
+        allow update: if isSignedIn() && isValidId(channelId) && memberHasPerm(serverId, 'manageChannels') && isValidChannel(incoming());
+        allow delete: if isSignedIn() && isValidId(channelId) && memberHasPerm(serverId, 'manageChannels');
+      }
+
+      match /audit_logs/{logId} {
+        allow get: if isValidId(logId) && (
+          isServerAdminOrOwner(serverId) ||
+          memberHasPerm(serverId, 'manageServer') ||
+          memberHasPerm(serverId, 'manageRoles') ||
+          memberHasPerm(serverId, 'kickMembers') ||
+          memberHasPerm(serverId, 'banMembers')
+        );
+        allow list: if isServerAdminOrOwner(serverId) ||
+          memberHasPerm(serverId, 'manageServer') ||
+          memberHasPerm(serverId, 'manageRoles') ||
+          memberHasPerm(serverId, 'kickMembers') ||
+          memberHasPerm(serverId, 'banMembers');
+        allow create: if isServerMember(serverId) && isValidId(logId) && isValidAuditLog(incoming()) &&
+          incoming().createdAt == request.time;
+        allow update, delete: if false;
       }
 
       match /messages/{messageId} {
@@ -300,16 +420,21 @@ service cloud.firestore {
         allow list: if isServerMember(serverId);
         allow create: if isServerMember(serverId) && isValidId(messageId) && isValidMessage(incoming()) &&
           incoming().authorId == request.auth.uid &&
-          incoming().createdAt == request.time;
+          incoming().createdAt == request.time &&
+          (isServerOwner(serverId) || isServerAdminOrOwner(serverId) ||
+            !exists(/databases/$(database)/documents/servers/$(serverId)/members/$(request.auth.uid)) ||
+            !('perms' in getMemberData(serverId)) ||
+            !('sendMessages' in getMemberData(serverId).perms) ||
+            getMemberData(serverId).perms.sendMessages == true);
         allow update: if isServerMember(serverId) && isValidId(messageId) && isValidMessage(incoming()) &&
           incoming().authorId == existing().authorId &&
           incoming().createdAt == existing().createdAt && (
             (existing().authorId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['content', 'editedAt'])) ||
             incoming().diff(existing()).affectedKeys().hasOnly(['reactions']) ||
-            (isServerAdminOrOwner(serverId) && incoming().diff(existing()).affectedKeys().hasOnly(['pinned']))
+            (memberHasPerm(serverId, 'manageMessages') && incoming().diff(existing()).affectedKeys().hasOnly(['pinned']))
           );
         allow delete: if isServerMember(serverId) && isValidId(messageId) &&
-          (existing().authorId == request.auth.uid || isServerAdminOrOwner(serverId));
+          (existing().authorId == request.auth.uid || memberHasPerm(serverId, 'manageMessages'));
       }
     }
 

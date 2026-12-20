@@ -34,6 +34,7 @@ import {
   Phone,
   Loader2,
   AtSign,
+  Copy,
 } from 'lucide-react';
 import { db, formatFirestoreTime, generateId, handleFirestoreError, OperationType } from '../lib/firebase';
 import {
@@ -46,6 +47,7 @@ import {
 } from '../types';
 import { Avatar } from './Avatar';
 import { NitroBadge } from './DasmanLogo';
+import { ContextMenu, ContextMenuItem } from './ContextMenu';
 import { t } from '../lib/i18n';
 
 interface ChatViewProps {
@@ -57,7 +59,9 @@ interface ChatViewProps {
   currentUser: PublicUser;
   usersMap: Record<string, PublicUser>;
   roles?: ServerRole[];
+  memberRoleColorMap?: Record<string, string>;
   isAdminOrOwner?: boolean;
+  canManageMessages?: boolean;
   canPost?: boolean;
   language: Language;
   typingUsers: Record<string, string>;
@@ -81,7 +85,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
   currentUser,
   usersMap,
   roles = [],
+  memberRoleColorMap,
   isAdminOrOwner = false,
+  canManageMessages,
   canPost = true,
   language,
   typingUsers,
@@ -92,6 +98,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   showMembersToggle = false,
   onOpenUserProfile,
 }) => {
+  const canModerateMessages = Boolean(canManageMessages ?? isAdminOrOwner);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loading, setLoading] = useState(true);
   const [text, setText] = useState('');
@@ -109,10 +116,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [errorBanner, setErrorBanner] = useState('');
   const [reportTarget, setReportTarget] = useState<ChatMessage | null>(null);
   const [reportReason, setReportReason] = useState('');
+  const [msgContextMenu, setMsgContextMenu] = useState<{ x: number; y: number; msg: ChatMessage } | null>(null);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const typingTimerRef = useRef<number | null>(null);
+  const fallbackUnsubRef = useRef<(() => void) | null>(null);
 
   const channelKey = mode === 'server' && serverId && channel ? `srv:${serverId}:${channel.id}` : `dm:${dmThreadId}`;
   const messagesCollectionPath =
@@ -156,7 +165,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
             where('channelId', '==', channel.id),
             limit(120)
           );
-          onSnapshot(
+          fallbackUnsubRef.current?.();
+          fallbackUnsubRef.current = onSnapshot(
             fallbackQ,
             (snap) => {
               const list: ChatMessage[] = snap.docs
@@ -177,7 +187,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
       }
     );
 
-    return () => unsub();
+    return () => {
+      unsub();
+      fallbackUnsubRef.current?.();
+      fallbackUnsubRef.current = null;
+    };
   }, [mode, serverId, channel?.id, dmThreadId, messagesCollectionPath]);
 
   const filteredMessages = useMemo(() => {
@@ -478,7 +492,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   </span>
                   <span className="text-zinc-600 dark:text-zinc-300 break-words">{pm.content}</span>
                 </div>
-                {(isAdminOrOwner || mode === 'dm') && (
+                {(canModerateMessages || mode === 'dm') && (
                   <button
                     type="button"
                     onClick={() => handleTogglePin(pm)}
@@ -532,6 +546,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
             return (
               <div
                 key={msg.id}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  setMsgContextMenu({ x: e.clientX, y: e.clientY, msg });
+                }}
                 className="msg-item group relative flex gap-3 px-2 py-1.5 rounded-lg hover:bg-zinc-100/80 dark:hover:bg-[#22242D]/80 transition-colors"
               >
                 <button
@@ -561,7 +579,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       type="button"
                       onClick={() => author && onOpenUserProfile?.(author)}
                       className="text-sm font-semibold hover:underline"
-                      style={{ color: author?.accentColor || undefined }}
+                      style={{ color: memberRoleColorMap?.[msg.authorId] || author?.accentColor || undefined }}
                     >
                       {authorName}
                     </button>
@@ -704,7 +722,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   >
                     <Reply className="w-3.5 h-3.5" />
                   </button>
-                  {(isAdminOrOwner || mode === 'dm') && (
+                  {(canModerateMessages || mode === 'dm') && (
                     <button
                       type="button"
                       onClick={() => handleTogglePin(msg)}
@@ -727,7 +745,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       <Pencil className="w-3.5 h-3.5" />
                     </button>
                   )}
-                  {(isOwn || isAdminOrOwner) && (
+                  {(isOwn || canModerateMessages) && (
                     <button
                       type="button"
                       onClick={() => handleDelete(msg.id)}
@@ -975,6 +993,68 @@ export const ChatView: React.FC<ChatViewProps> = ({
           </div>
         </div>
       )}
+      {/* Message Right-Click Context Menu */}
+      {msgContextMenu && (() => {
+        const m = msgContextMenu.msg;
+        const isOwnMsg = m.authorId === currentUser.uid;
+        const menuItems: ContextMenuItem[] = [
+          {
+            label: t(language, 'reply'),
+            icon: <Reply className="w-3.5 h-3.5" />,
+            onClick: () => setReplyTo(m),
+          },
+          {
+            label: t(language, 'copyText'),
+            icon: <Copy className="w-3.5 h-3.5" />,
+            disabled: !m.content,
+            onClick: () => navigator.clipboard?.writeText(m.content || '').catch(() => {}),
+          },
+        ];
+        if (canModerateMessages || mode === 'dm') {
+          menuItems.push({
+            label: m.pinned ? t(language, 'unpin') : t(language, 'pin'),
+            icon: <Pin className="w-3.5 h-3.5" />,
+            onClick: () => handleTogglePin(m),
+          });
+        }
+        if (isOwnMsg) {
+          menuItems.push({
+            label: t(language, 'edit'),
+            icon: <Pencil className="w-3.5 h-3.5" />,
+            onClick: () => {
+              setEditingMsgId(m.id);
+              setEditDraft(m.content);
+            },
+          });
+        }
+        if (isOwnMsg || canModerateMessages) {
+          menuItems.push({
+            label: t(language, 'delete'),
+            icon: <Trash2 className="w-3.5 h-3.5" />,
+            danger: true,
+            dividerBefore: true,
+            onClick: () => handleDelete(m.id),
+          });
+        }
+        if (!isOwnMsg) {
+          menuItems.push({
+            label: t(language, 'reportUser'),
+            icon: <Flag className="w-3.5 h-3.5" />,
+            danger: true,
+            dividerBefore: !(isOwnMsg || canModerateMessages),
+            onClick: () => setReportTarget(m),
+          });
+        }
+        return (
+          <ContextMenu
+            x={msgContextMenu.x}
+            y={msgContextMenu.y}
+            items={menuItems}
+            rtl={language === 'ar'}
+            onClose={() => setMsgContextMenu(null)}
+          />
+        );
+      })()}
     </div>
   );
 };

@@ -1,11 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { onAuthStateChanged, User as FirebaseUser } from 'firebase/auth';
 import {
+  addDoc,
   collection,
   deleteDoc,
   doc,
   getDoc,
-  getDocs,
   increment,
   limit,
   onSnapshot,
@@ -14,6 +14,7 @@ import {
   setDoc,
   updateDoc,
   where,
+  writeBatch,
 } from 'firebase/firestore';
 import {
   Plus,
@@ -43,6 +44,16 @@ import {
   Globe,
   Loader2,
   Trash2,
+  Pencil,
+  Video,
+  MonitorUp,
+  WifiOff,
+  MessageSquare,
+  Ban,
+  Flag,
+  UserX,
+  GripVertical,
+  Signal,
 } from 'lucide-react';
 import { auth, db, generateId, generateInviteCode, testConnection } from './lib/firebase';
 import { apiUrl } from './lib/api';
@@ -50,8 +61,10 @@ import {
   ChannelCategory,
   ChannelDoc,
   ChannelType,
+  DEFAULT_EVERYONE_PERMISSIONS,
   DEFAULT_PRIVATE_PREFS,
   DmThreadDoc,
+  FULL_ADMIN_PERMISSIONS,
   FriendRequestDoc,
   Language,
   PrivateUser,
@@ -62,6 +75,12 @@ import {
   ThemeMode,
   UserStatus,
 } from './types';
+import {
+  canManageTargetMember,
+  computeMemberPermissions,
+  hasPermission,
+  writeServerAuditLog,
+} from './lib/permissions';
 import { DasmanLogo, NitroBadge } from './components/DasmanLogo';
 import { Avatar } from './components/Avatar';
 import { AuthGate } from './components/AuthGate';
@@ -71,8 +90,9 @@ import { FriendsView } from './components/FriendsView';
 import { NitroView } from './components/NitroView';
 import { DownloadWindowsView } from './components/DownloadWindowsView';
 import { SettingsModal, SettingsTab } from './components/SettingsModal';
-import { ServerSettingsModal } from './components/ServerSettingsModal';
+import { ServerSettingsModal, SettingsTabKey } from './components/ServerSettingsModal';
 import { ProfilePopover } from './components/ProfilePopover';
+import { ContextMenu, ContextMenuItem } from './components/ContextMenu';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { useRealtimeVoice } from './hooks/useRealtimeVoice';
 import { t } from './lib/i18n';
@@ -114,11 +134,15 @@ function DasmanApp() {
   // Modals & Toasts
   const [settingsOpen, setSettingsOpen] = useState<SettingsTab | null>(null);
   const [serverSettingsOpen, setServerSettingsOpen] = useState(false);
+  const [serverSettingsTab, setServerSettingsTab] = useState<SettingsTabKey | undefined>(undefined);
   const [profilePopoverUser, setProfilePopoverUser] = useState<PublicUser | null>(null);
   const [createServerModal, setCreateServerModal] = useState(false);
   const [joinServerModal, setJoinServerModal] = useState(false);
   const [createChannelModal, setCreateChannelModal] = useState(false);
   const [createCategoryModal, setCreateCategoryModal] = useState(false);
+  const [editingChannel, setEditingChannel] = useState<ChannelDoc | null>(null);
+  const [editingCategory, setEditingCategory] = useState<ChannelCategory | null>(null);
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number; items: ContextMenuItem[] } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
   // Modal Form States
@@ -128,7 +152,14 @@ function DasmanApp() {
   const [newChannelName, setNewChannelName] = useState('');
   const [newChannelType, setNewChannelType] = useState<ChannelType>('text');
   const [newChannelCategoryId, setNewChannelCategoryId] = useState('');
+  const [newChannelTopic, setNewChannelTopic] = useState('');
+  const [newChannelPrivate, setNewChannelPrivate] = useState(false);
+  const [newChannelAllowedRoles, setNewChannelAllowedRoles] = useState<string[]>([]);
   const [newCategoryName, setNewCategoryName] = useState('');
+  const [dragChannelId, setDragChannelId] = useState<string | null>(null);
+  const [dragOverChannelId, setDragOverChannelId] = useState<string | null>(null);
+  const [dragOverCategoryId, setDragOverCategoryId] = useState<string | null>(null);
+  const [modalBusy, setModalBusy] = useState(false);
   const [modalError, setModalError] = useState('');
 
   const showToast = useCallback((text: string) => {
@@ -249,6 +280,7 @@ function DasmanApp() {
     avatarUrl: publicUser?.avatarUrl || '',
     status: publicUser?.status || 'online',
     nitroActive: Boolean(publicUser?.nitroActive),
+    soundEnabled: privateUser?.notifications.soundEnabled ?? true,
     voiceSettings: privateUser?.voice || DEFAULT_PRIVATE_PREFS.voice,
     onMessagePing: (payload) => {
       showToast(`${payload.fromName}: ${payload.preview}`);
@@ -268,34 +300,41 @@ function DasmanApp() {
     if (!publicUser) return;
     const uid = publicUser.uid;
 
-    const unsubUsers = onSnapshot(query(collection(db, 'users'), limit(150)), (snap) => {
-      const map: Record<string, PublicUser> = {};
-      snap.docs.forEach((d) => {
-        map[d.id] = d.data() as PublicUser;
-      });
-      setUsersMap(map);
-    });
+    const unsubUsers = onSnapshot(
+      query(collection(db, 'users'), limit(150)),
+      (snap) => {
+        const map: Record<string, PublicUser> = {};
+        snap.docs.forEach((d) => {
+          map[d.id] = d.data() as PublicUser;
+        });
+        setUsersMap(map);
+      },
+      (err) => console.warn('Users listener error:', err.message)
+    );
 
-    const unsubServers = onSnapshot(query(collection(db, 'servers'), limit(50)), async (snap) => {
-      const allServers: ServerDoc[] = snap.docs.map((d) => ({
-        id: d.id,
-        ...(d.data() as Omit<ServerDoc, 'id'>),
-      }));
-      setServers(allServers);
-      // Verify which servers the user belongs to
-      const checks = await Promise.all(
-        allServers.map(async (s) => {
-          if (s.ownerId === uid) return s.id;
-          try {
-            const ms = await getDoc(doc(db, `servers/${s.id}/members`, uid));
-            return ms.exists() ? s.id : null;
-          } catch {
-            return null;
-          }
-        })
-      );
-      setMemberServerIds(checks.filter((x): x is string => Boolean(x)));
-    });
+    const unsubServers = onSnapshot(
+      query(collection(db, 'servers'), limit(50)),
+      async (snap) => {
+        const allServers: ServerDoc[] = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<ServerDoc, 'id'>),
+        }));
+        setServers(allServers);
+        const checks = await Promise.all(
+          allServers.map(async (s) => {
+            if (s.ownerId === uid) return s.id;
+            try {
+              const ms = await getDoc(doc(db, `servers/${s.id}/members`, uid));
+              return ms.exists() ? s.id : null;
+            } catch {
+              return null;
+            }
+          })
+        );
+        setMemberServerIds(checks.filter((x): x is string => Boolean(x)));
+      },
+      (err) => console.warn('Servers listener error:', err.message)
+    );
 
     const unsubFriends = onSnapshot(
       query(collection(db, 'friend_requests'), where('participants', 'array-contains', uid), limit(100)),
@@ -303,21 +342,24 @@ function DasmanApp() {
         setFriendRequests(
           snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<FriendRequestDoc, 'id'>) }))
         );
-      }
+      },
+      (err) => console.warn('Friends listener error:', err.message)
     );
 
     const unsubDms = onSnapshot(
       query(collection(db, 'dm_threads'), where('participantIds', 'array-contains', uid), limit(50)),
       (snap) => {
         setDmThreads(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<DmThreadDoc, 'id'>) })));
-      }
+      },
+      (err) => console.warn('DMs listener error:', err.message)
     );
 
     const unsubBlocks = onSnapshot(
       query(collection(db, 'blocks'), where('blockerId', '==', uid), limit(100)),
       (snap) => {
         setBlockedUids(snap.docs.map((d) => String(d.data()?.blockedUid || '')).filter(Boolean));
-      }
+      },
+      (err) => console.warn('Blocks listener error:', err.message)
     );
 
     return () => {
@@ -349,37 +391,56 @@ function DasmanApp() {
       return;
     }
     const sid = activeServer.id;
-    const u1 = onSnapshot(collection(db, `servers/${sid}/members`), (snap) => {
-      setServerMembers(snap.docs.map((d) => ({ ...(d.data() as ServerMember), uid: d.id })));
-    });
-    const u2 = onSnapshot(collection(db, `servers/${sid}/roles`), (snap) => {
-      setServerRoles(
-        snap.docs
-          .map((d) => ({ id: d.id, ...(d.data() as Omit<ServerRole, 'id'>) }))
-          .sort((a, b) => b.position - a.position)
-      );
-    });
-    const u3 = onSnapshot(collection(db, `servers/${sid}/categories`), (snap) => {
-      setServerCategories(
-        snap.docs
-          .map((d) => ({ id: d.id, ...(d.data() as Omit<ChannelCategory, 'id'>) }))
-          .sort((a, b) => a.position - b.position)
-      );
-    });
-    const u4 = onSnapshot(collection(db, `servers/${sid}/channels`), (snap) => {
-      const list = snap.docs
-        .map((d) => ({ id: d.id, ...(d.data() as Omit<ChannelDoc, 'id'>) }))
-        .sort((a, b) => a.position - b.position);
-      setServerChannels(list);
-      setSelectedChannelId((cur) => (cur && list.some((c) => c.id === cur) ? cur : list[0]?.id || null));
-    });
+    const u1 = onSnapshot(
+      collection(db, `servers/${sid}/members`),
+      (snap) => {
+        setServerMembers(snap.docs.map((d) => ({ ...(d.data() as ServerMember), uid: d.id })));
+      },
+      (err) => console.warn('Members listener error:', err.message)
+    );
+    const u2 = onSnapshot(
+      collection(db, `servers/${sid}/roles`),
+      (snap) => {
+        setServerRoles(
+          snap.docs
+            .map((d) => ({ id: d.id, ...(d.data() as Omit<ServerRole, 'id'>) }))
+            .sort((a, b) => b.position - a.position)
+        );
+      },
+      (err) => console.warn('Roles listener error:', err.message)
+    );
+    const u3 = onSnapshot(
+      collection(db, `servers/${sid}/categories`),
+      (snap) => {
+        setServerCategories(
+          snap.docs
+            .map((d) => ({ id: d.id, ...(d.data() as Omit<ChannelCategory, 'id'>) }))
+            .sort((a, b) => a.position - b.position)
+        );
+      },
+      (err) => console.warn('Categories listener error:', err.message)
+    );
+    const u4 = onSnapshot(
+      collection(db, `servers/${sid}/channels`),
+      (snap) => {
+        const list = snap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<ChannelDoc, 'id'>) }))
+          .sort((a, b) => a.position - b.position);
+        setServerChannels(list);
+        setSelectedChannelId((cur) => (cur && list.some((c) => c.id === cur) ? cur : list[0]?.id || null));
+      },
+      (err) => {
+        console.warn('Channels listener error:', err.message);
+        showToast(err.message);
+      }
+    );
     return () => {
       u1();
       u2();
       u3();
       u4();
     };
-  }, [activeServer?.id, publicUser?.uid]);
+  }, [activeServer?.id, publicUser?.uid, showToast]);
 
   const activeChannel = useMemo(
     () => serverChannels.find((c) => c.id === selectedChannelId) || null,
@@ -391,38 +452,121 @@ function DasmanApp() {
     [serverMembers, publicUser?.uid]
   );
 
-  const isServerAdminOrOwner = Boolean(
-    activeServer && publicUser && (activeServer.ownerId === publicUser.uid || myMemberRecord?.isAdmin)
+  const myStats = useMemo(
+    () => computeMemberPermissions(myMemberRecord, activeServer, serverRoles),
+    [myMemberRecord, activeServer, serverRoles]
   );
 
-  // Filter channels according to type & role permissions
+  const isServerAdminOrOwner = myStats.isOwner || myStats.isAdmin;
+  const canManageServer = hasPermission(myStats.perms, 'manageServer');
+  const canManageRoles = hasPermission(myStats.perms, 'manageRoles');
+  const canManageChannels = hasPermission(myStats.perms, 'manageChannels');
+  const canManageMessages = hasPermission(myStats.perms, 'manageMessages');
+  const canKickMembers = hasPermission(myStats.perms, 'kickMembers');
+  const canBanMembers = hasPermission(myStats.perms, 'banMembers');
+  const canCreateInvites = hasPermission(myStats.perms, 'createInvites');
+  const canConnectVoice = hasPermission(myStats.perms, 'connectVoice');
+  const canStream = hasPermission(myStats.perms, 'stream');
+  const canMuteMembers = hasPermission(myStats.perms, 'muteMembers');
+  const canOpenServerSettings =
+    myStats.isOwner || canManageServer || canManageRoles || canBanMembers || canCreateInvites || canKickMembers;
+
+  // Map member UID -> highest role color for ChatView & Members list
+  const memberRoleColorMap = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const m of serverMembers) {
+      const top = serverRoles.find((r) => (m.roleIds || []).includes(r.id));
+      if (top?.color) map[m.uid] = top.color;
+    }
+    return map;
+  }, [serverMembers, serverRoles]);
+
+  // Filter channels according to type, isPrivate & role permissions
   const visibleChannels = useMemo(() => {
     return serverChannels.filter((ch) => {
-      if (isServerAdminOrOwner) return true;
-      if (ch.type === 'staff' || ch.type === 'private') return false;
-      if (ch.type === 'role' && ch.allowedRoleIds.length > 0) {
+      if (isServerAdminOrOwner || canManageChannels) return true;
+      if (!hasPermission(myStats.perms, 'viewChannels')) return false;
+      if (ch.type === 'staff') return false;
+      if (ch.type === 'private' || ch.isPrivate || (ch.type === 'role' && ch.allowedRoleIds.length > 0)) {
+        if (!ch.allowedRoleIds || ch.allowedRoleIds.length === 0) return false;
         return ch.allowedRoleIds.some((rid) => myMemberRecord?.roleIds.includes(rid));
       }
       return true;
     });
-  }, [serverChannels, isServerAdminOrOwner, myMemberRecord]);
+  }, [serverChannels, isServerAdminOrOwner, canManageChannels, myStats.perms, myMemberRecord]);
 
   const canPostInActiveChannel = useMemo(() => {
     if (!activeChannel) return true;
-    if (activeChannel.type === 'announcement') return isServerAdminOrOwner;
-    return true;
-  }, [activeChannel, isServerAdminOrOwner]);
+    if (activeChannel.type === 'announcement') return isServerAdminOrOwner || canManageMessages;
+    return hasPermission(myStats.perms, 'sendMessages');
+  }, [activeChannel, isServerAdminOrOwner, canManageMessages, myStats.perms]);
 
   const activeDm = useMemo(
     () => dmThreads.find((d) => d.id === selectedDmId) || null,
     [dmThreads, selectedDmId]
   );
 
+  // Group server members like Discord (Hoisted Roles -> Online -> Offline)
+  const groupedMembers = useMemo(() => {
+    const getEff = (uid: string): 'online' | 'idle' | 'dnd' | 'offline' => {
+      const p = voice.presenceMap[uid];
+      if (p === 'online' || p === 'idle' || p === 'dnd') return p;
+      return 'offline';
+    };
+
+    const groups: Array<{ id: string; label: string; color?: string; members: ServerMember[] }> = [];
+    const hoistedRoles = serverRoles.filter((r) => r.hoist);
+    const assignedOnline = new Set<string>();
+    const offline: ServerMember[] = [];
+    const unhoistedOnline: ServerMember[] = [];
+
+    const sortedAll = [...serverMembers].sort((a, b) => {
+      const na = (a.nickname || usersMap[a.uid]?.displayName || a.uid).toLowerCase();
+      const nb = (b.nickname || usersMap[b.uid]?.displayName || b.uid).toLowerCase();
+      return na.localeCompare(nb);
+    });
+
+    for (const r of hoistedRoles) {
+      const list = sortedAll.filter(
+        (m) => getEff(m.uid) !== 'offline' && !assignedOnline.has(m.uid) && (m.roleIds || []).includes(r.id)
+      );
+      if (list.length > 0) {
+        list.forEach((m) => assignedOnline.add(m.uid));
+        groups.push({ id: `role_${r.id}`, label: r.name.toUpperCase(), color: r.color, members: list });
+      }
+    }
+
+    for (const m of sortedAll) {
+      if (getEff(m.uid) === 'offline') {
+        offline.push(m);
+      } else if (!assignedOnline.has(m.uid)) {
+        unhoistedOnline.push(m);
+      }
+    }
+
+    if (unhoistedOnline.length > 0) {
+      groups.push({
+        id: 'online',
+        label: language === 'ar' ? 'متصلون' : 'ONLINE',
+        members: unhoistedOnline,
+      });
+    }
+    if (offline.length > 0) {
+      groups.push({
+        id: 'offline',
+        label: language === 'ar' ? 'غير متصلين' : 'OFFLINE',
+        members: offline,
+      });
+    }
+    return groups;
+  }, [serverMembers, serverRoles, voice.presenceMap, usersMap, language]);
+
   // Actions: Create Server, Join Server, Create Category, Create Channel
   const handleCreateServer = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!publicUser || !newServerName.trim()) return;
     setModalError('');
+    setModalBusy(true);
     try {
       const serverId = generateId(16);
       const inviteCode = generateInviteCode(8);
@@ -432,6 +576,7 @@ function DasmanApp() {
         iconUrl: newServerIcon.trim().slice(0, 1000),
         ownerId: publicUser.uid,
         inviteCode,
+        defaultPermissions: DEFAULT_EVERYONE_PERMISSIONS,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -441,6 +586,8 @@ function DasmanApp() {
         roleIds: [],
         isOwner: true,
         isAdmin: true,
+        highestRolePos: 9999,
+        perms: FULL_ADMIN_PERMISSIONS,
         joinedAt: serverTimestamp(),
       });
       await setDoc(doc(db, 'invites', inviteCode), {
@@ -469,6 +616,7 @@ function DasmanApp() {
         position: 0,
         topic: language === 'ar' ? 'أهلاً بكم في السيرفر!' : 'Welcome to the server!',
         allowedRoleIds: [],
+        isPrivate: false,
         createdAt: serverTimestamp(),
       });
       await setDoc(doc(db, `servers/${serverId}/channels`, generateId(10)), {
@@ -478,6 +626,7 @@ function DasmanApp() {
         position: 1,
         topic: '',
         allowedRoleIds: [],
+        isPrivate: false,
         createdAt: serverTimestamp(),
       });
       await setDoc(doc(db, `servers/${serverId}/channels`, generateId(10)), {
@@ -487,6 +636,7 @@ function DasmanApp() {
         position: 0,
         topic: '',
         allowedRoleIds: [],
+        isPrivate: false,
         createdAt: serverTimestamp(),
       });
       setMemberServerIds((prev) => Array.from(new Set([...prev, serverId])));
@@ -499,6 +649,8 @@ function DasmanApp() {
       showToast(language === 'ar' ? 'تم إنشاء السيرفر بنجاح!' : 'Server created!');
     } catch (err) {
       setModalError(err instanceof Error ? err.message : 'Could not create server.');
+    } finally {
+      setModalBusy(false);
     }
   };
 
@@ -510,6 +662,7 @@ function DasmanApp() {
     const extractedCode = raw.split('/').pop()?.trim().toUpperCase() || '';
     if (!extractedCode) return;
 
+    setModalBusy(true);
     try {
       const invSnap = await getDoc(doc(db, 'invites', extractedCode));
       if (!invSnap.exists()) {
@@ -528,6 +681,8 @@ function DasmanApp() {
         roleIds: [],
         isOwner: false,
         isAdmin: false,
+        highestRolePos: 0,
+        perms: DEFAULT_EVERYONE_PERMISSIONS,
         joinedAt: serverTimestamp(),
       });
       await updateDoc(doc(db, 'invites', extractedCode), { uses: increment(1) }).catch(() => {});
@@ -539,48 +694,320 @@ function DasmanApp() {
       showToast(language === 'ar' ? 'انضممت إلى السيرفر بنجاح!' : 'Joined server!');
     } catch (err) {
       setModalError(err instanceof Error ? err.message : 'Could not join server.');
+    } finally {
+      setModalBusy(false);
     }
   };
 
-  const handleLeaveServer = async () => {
-    if (!activeServer || !publicUser || activeServer.ownerId === publicUser.uid) return;
+  const handleLeaveServer = async (srvId?: string) => {
+    const targetSrvId = srvId || activeServer?.id;
+    const srv = servers.find((s) => s.id === targetSrvId);
+    if (!srv || !publicUser || srv.ownerId === publicUser.uid) return;
     try {
-      await deleteDoc(doc(db, `servers/${activeServer.id}/members`, publicUser.uid));
-      setMemberServerIds((prev) => prev.filter((id) => id !== activeServer.id));
-      setSelectedServerId(null);
-      setActiveArea('home');
+      await deleteDoc(doc(db, `servers/${srv.id}/members`, publicUser.uid));
+      setMemberServerIds((prev) => prev.filter((id) => id !== srv.id));
+      if (selectedServerId === srv.id) {
+        setSelectedServerId(null);
+        setActiveArea('home');
+      }
       showToast(language === 'ar' ? 'غادرت السيرفر.' : 'Left server.');
     } catch (err) {
-      console.error(err);
+      showToast(err instanceof Error ? err.message : 'Failed to leave server.');
     }
+  };
+
+  const openCreateChannelModal = (categoryId = '') => {
+    setModalError('');
+    setNewChannelName('');
+    setNewChannelType('text');
+    setNewChannelCategoryId(categoryId);
+    setNewChannelTopic('');
+    setNewChannelPrivate(false);
+    setNewChannelAllowedRoles([]);
+    setCreateChannelModal(true);
+  };
+
+  const openEditChannelModal = (ch: ChannelDoc) => {
+    setModalError('');
+    setEditingChannel(ch);
+    setNewChannelName(ch.name);
+    setNewChannelType(ch.type);
+    setNewChannelCategoryId(ch.categoryId || '');
+    setNewChannelTopic(ch.topic || '');
+    setNewChannelPrivate(Boolean(ch.isPrivate));
+    setNewChannelAllowedRoles(ch.allowedRoleIds || []);
   };
 
   const handleCreateChannel = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeServer || !newChannelName.trim()) return;
-    const chId = generateId(12);
-    await setDoc(doc(db, `servers/${activeServer.id}/channels`, chId), {
-      name: newChannelName.trim().toLowerCase().replace(/\s+/g, '-').slice(0, 64),
-      type: newChannelType,
-      categoryId: newChannelCategoryId || '',
-      position: serverChannels.length,
-      topic: '',
-      allowedRoleIds: [],
-      createdAt: serverTimestamp(),
-    });
-    setNewChannelName('');
-    setCreateChannelModal(false);
+    if (!activeServer || !publicUser) return;
+    if (!canManageChannels) {
+      setModalError(t(language, 'noPermission'));
+      return;
+    }
+    const cleaned = newChannelName.trim();
+    if (!cleaned) {
+      setModalError(language === 'ar' ? 'أدخل اسم الروم.' : 'Enter a channel name.');
+      return;
+    }
+    setModalError('');
+    setModalBusy(true);
+    try {
+      const chId = generateId(12);
+      const formattedName =
+        newChannelType === 'voice'
+          ? cleaned.slice(0, 64)
+          : cleaned.toLowerCase().replace(/\s+/g, '-').slice(0, 64);
+      await setDoc(doc(db, `servers/${activeServer.id}/channels`, chId), {
+        name: formattedName,
+        type: newChannelType,
+        categoryId: newChannelCategoryId || '',
+        position: serverChannels.length,
+        topic: newChannelTopic.trim().slice(0, 300),
+        allowedRoleIds: newChannelAllowedRoles.slice(0, 20),
+        isPrivate: newChannelPrivate || newChannelType === 'private',
+        createdAt: serverTimestamp(),
+      });
+      await writeServerAuditLog({
+        serverId: activeServer.id,
+        actorId: publicUser.uid,
+        actorName: publicUser.displayName,
+        action: language === 'ar' ? 'إنشاء روم' : 'Created channel',
+        targetType: 'channel',
+        targetName: formattedName,
+      });
+      setSelectedChannelId(chId);
+      setNewChannelName('');
+      setNewChannelTopic('');
+      setNewChannelAllowedRoles([]);
+      setNewChannelPrivate(false);
+      setCreateChannelModal(false);
+      showToast(language === 'ar' ? `تم إنشاء الروم "${formattedName}"` : `Created #${formattedName}`);
+    } catch (err) {
+      setModalError(err instanceof Error ? err.message : 'Failed to create channel.');
+    } finally {
+      setModalBusy(false);
+    }
+  };
+
+  const handleSaveEditChannel = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeServer || !publicUser || !editingChannel) return;
+    if (!canManageChannels) {
+      setModalError(t(language, 'noPermission'));
+      return;
+    }
+    const cleaned = newChannelName.trim();
+    if (!cleaned) return;
+    setModalError('');
+    setModalBusy(true);
+    try {
+      const formattedName =
+        newChannelType === 'voice'
+          ? cleaned.slice(0, 64)
+          : cleaned.toLowerCase().replace(/\s+/g, '-').slice(0, 64);
+      await updateDoc(doc(db, `servers/${activeServer.id}/channels`, editingChannel.id), {
+        name: formattedName,
+        type: newChannelType,
+        categoryId: newChannelCategoryId || '',
+        topic: newChannelTopic.trim().slice(0, 300),
+        allowedRoleIds: newChannelAllowedRoles.slice(0, 20),
+        isPrivate: newChannelPrivate || newChannelType === 'private',
+      });
+      await writeServerAuditLog({
+        serverId: activeServer.id,
+        actorId: publicUser.uid,
+        actorName: publicUser.displayName,
+        action: language === 'ar' ? 'تعديل روم' : 'Edited channel',
+        targetType: 'channel',
+        targetName: formattedName,
+      });
+      setEditingChannel(null);
+      showToast(language === 'ar' ? 'تم حفظ تعديلات الروم.' : 'Channel updated.');
+    } catch (err) {
+      setModalError(err instanceof Error ? err.message : 'Failed to update channel.');
+    } finally {
+      setModalBusy(false);
+    }
+  };
+
+  const handleDeleteChannel = async (ch: ChannelDoc) => {
+    if (!activeServer || !publicUser || !canManageChannels) return;
+    try {
+      await deleteDoc(doc(db, `servers/${activeServer.id}/channels`, ch.id));
+      await writeServerAuditLog({
+        serverId: activeServer.id,
+        actorId: publicUser.uid,
+        actorName: publicUser.displayName,
+        action: language === 'ar' ? 'حذف روم' : 'Deleted channel',
+        targetType: 'channel',
+        targetName: ch.name,
+      });
+      showToast(language === 'ar' ? 'تم حذف الروم.' : 'Channel deleted.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to delete channel.');
+    }
   };
 
   const handleCreateCategory = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeServer || !newCategoryName.trim()) return;
-    await setDoc(doc(db, `servers/${activeServer.id}/categories`, generateId(10)), {
-      name: newCategoryName.trim().slice(0, 60),
-      position: serverCategories.length,
-    });
-    setNewCategoryName('');
-    setCreateCategoryModal(false);
+    if (!activeServer || !publicUser || !newCategoryName.trim()) return;
+    if (!canManageChannels) {
+      setModalError(t(language, 'noPermission'));
+      return;
+    }
+    setModalError('');
+    setModalBusy(true);
+    try {
+      const catName = newCategoryName.trim().slice(0, 60);
+      await setDoc(doc(db, `servers/${activeServer.id}/categories`, generateId(10)), {
+        name: catName,
+        position: serverCategories.length,
+      });
+      await writeServerAuditLog({
+        serverId: activeServer.id,
+        actorId: publicUser.uid,
+        actorName: publicUser.displayName,
+        action: language === 'ar' ? 'إنشاء تصنيف' : 'Created category',
+        targetType: 'category',
+        targetName: catName,
+      });
+      setNewCategoryName('');
+      setCreateCategoryModal(false);
+      showToast(language === 'ar' ? 'تم إنشاء التصنيف.' : 'Category created.');
+    } catch (err) {
+      setModalError(err instanceof Error ? err.message : 'Failed to create category.');
+    } finally {
+      setModalBusy(false);
+    }
+  };
+
+  const handleSaveEditCategory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeServer || !publicUser || !editingCategory || !newCategoryName.trim()) return;
+    setModalError('');
+    setModalBusy(true);
+    try {
+      const catName = newCategoryName.trim().slice(0, 60);
+      await updateDoc(doc(db, `servers/${activeServer.id}/categories`, editingCategory.id), {
+        name: catName,
+      });
+      setEditingCategory(null);
+      setNewCategoryName('');
+      showToast(language === 'ar' ? 'تم تحديث اسم التصنيف.' : 'Category renamed.');
+    } catch (err) {
+      setModalError(err instanceof Error ? err.message : 'Failed to update category.');
+    } finally {
+      setModalBusy(false);
+    }
+  };
+
+  const handleDeleteCategory = async (cat: ChannelCategory) => {
+    if (!activeServer || !publicUser || !canManageChannels || !cat.id) return;
+    try {
+      const batch = writeBatch(db);
+      for (const ch of serverChannels) {
+        if (ch.categoryId === cat.id) {
+          batch.update(doc(db, `servers/${activeServer.id}/channels`, ch.id), { categoryId: '' });
+        }
+      }
+      batch.delete(doc(db, `servers/${activeServer.id}/categories`, cat.id));
+      await batch.commit();
+      showToast(language === 'ar' ? 'تم حذف التصنيف.' : 'Category deleted.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to delete category.');
+    }
+  };
+
+  const handleDropChannel = async (targetCategoryId: string, beforeChannelId?: string) => {
+    if (!activeServer || !dragChannelId || !canManageChannels) return;
+    const dragged = serverChannels.find((c) => c.id === dragChannelId);
+    setDragChannelId(null);
+    setDragOverChannelId(null);
+    setDragOverCategoryId(null);
+    if (!dragged || dragged.id === beforeChannelId) return;
+
+    const rest = serverChannels.filter((c) => c.id !== dragged.id);
+    const updatedDragged = { ...dragged, categoryId: targetCategoryId };
+    let insertIdx = rest.length;
+    if (beforeChannelId) {
+      const found = rest.findIndex((c) => c.id === beforeChannelId);
+      if (found >= 0) insertIdx = found;
+    } else {
+      const lastInCat = rest
+        .map((c, idx) => ((c.categoryId || '') === targetCategoryId ? idx : -1))
+        .filter((idx) => idx >= 0)
+        .pop();
+      if (lastInCat !== undefined) insertIdx = lastInCat + 1;
+    }
+    const nextOrder = [...rest.slice(0, insertIdx), updatedDragged, ...rest.slice(insertIdx)];
+    try {
+      const batch = writeBatch(db);
+      nextOrder.forEach((ch, idx) => {
+        if (ch.position !== idx || ch.id === dragged.id) {
+          batch.update(doc(db, `servers/${activeServer.id}/channels`, ch.id), {
+            position: idx,
+            categoryId: ch.categoryId || '',
+          });
+        }
+      });
+      await batch.commit();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not reorder channels.');
+    }
+  };
+
+  const handleMemberModeration = async (action: 'kick' | 'ban' | 'block' | 'report', m: ServerMember) => {
+    if (!activeServer || !publicUser) return;
+    const targetUser = usersMap[m.uid];
+    try {
+      if (action === 'kick') {
+        await deleteDoc(doc(db, `servers/${activeServer.id}/members`, m.uid));
+        await writeServerAuditLog({
+          serverId: activeServer.id,
+          actorId: publicUser.uid,
+          actorName: publicUser.displayName,
+          action: language === 'ar' ? 'طرد عضو' : 'Kicked member',
+          targetType: 'member',
+          targetName: targetUser?.displayName || m.uid,
+        });
+        showToast(language === 'ar' ? 'تم طرد العضو.' : 'Member kicked.');
+      } else if (action === 'ban') {
+        await setDoc(doc(db, `servers/${activeServer.id}/bans`, m.uid), {
+          blockerId: publicUser.uid,
+          blockedUid: m.uid,
+          createdAt: serverTimestamp(),
+        });
+        await deleteDoc(doc(db, `servers/${activeServer.id}/members`, m.uid));
+        await writeServerAuditLog({
+          serverId: activeServer.id,
+          actorId: publicUser.uid,
+          actorName: publicUser.displayName,
+          action: language === 'ar' ? 'حظر عضو' : 'Banned member',
+          targetType: 'ban',
+          targetName: targetUser?.displayName || m.uid,
+        });
+        showToast(language === 'ar' ? 'تم حظر العضو.' : 'Member banned.');
+      } else if (action === 'block') {
+        await setDoc(doc(db, 'blocks', `${publicUser.uid}_${m.uid}`), {
+          blockerId: publicUser.uid,
+          blockedUid: m.uid,
+          createdAt: serverTimestamp(),
+        });
+        showToast(language === 'ar' ? 'تم حظر المستخدم.' : 'User blocked.');
+      } else if (action === 'report') {
+        await addDoc(collection(db, 'reports'), {
+          reporterId: publicUser.uid,
+          targetType: 'user',
+          targetId: `${m.uid}_${generateId(6)}`.slice(0, 128),
+          reason: `Reported from server ${activeServer.name}`,
+          createdAt: serverTimestamp(),
+        });
+        showToast(language === 'ar' ? 'تم إرسال البلاغ.' : 'Report submitted.');
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Action failed.');
+    }
   };
 
   const handleOpenOrCreateDm = async (targetUid: string) => {
@@ -629,6 +1056,12 @@ function DasmanApp() {
   const handleCallFriend = async (targetUid: string) => {
     if (!publicUser) return;
     const roomId = `dmcall:${[publicUser.uid, targetUid].sort().join('_')}`;
+    setActiveArea('home');
+    setSelectedDmId(null);
+    voice.setCallStatus({
+      type: 'calling',
+      targetName: usersMap[targetUid]?.displayName || 'Friend',
+    });
     await voice.joinVoice(roomId);
     voice.ringUser(targetUid, roomId);
   };
@@ -658,6 +1091,18 @@ function DasmanApp() {
     if (type === 'staff') return <Shield className="w-4 h-4 text-violet-400 shrink-0" />;
     return <Hash className="w-4 h-4 text-zinc-400 shrink-0" />;
   };
+
+  const activeVoiceLabel = useMemo(() => {
+    if (!voice.activeRoomId) return '';
+    if (voice.activeRoomId.startsWith('srv:')) {
+      const [, srvId, chId] = voice.activeRoomId.split(':');
+      const srv = servers.find((s) => s.id === srvId);
+      const ch = serverChannels.find((c) => c.id === chId);
+      if (ch && srv) return `${ch.name} / ${srv.name}`;
+      if (srv) return srv.name;
+    }
+    return language === 'ar' ? 'مكالمة خاصة' : 'Direct Call';
+  }, [voice.activeRoomId, servers, serverChannels, language]);
 
   // Loading gate
   if (!authReady) {
@@ -699,8 +1144,11 @@ function DasmanApp() {
     .filter(Boolean)
     .join(' ');
 
+  const isRtl = language === 'ar';
+
   return (
     <div
+      dir="ltr"
       className={`h-screen w-screen flex overflow-hidden bg-[#F4F5F8] dark:bg-[#0E0F12] text-zinc-900 dark:text-zinc-100 ${accessibilityClasses}`}
       style={{ fontSize: `${privateUser.accessibility.fontScale || 100}%` }}
     >
@@ -712,11 +1160,11 @@ function DasmanApp() {
         />
       )}
 
-      {/* 1. Server Rail (Left/Start) */}
+      {/* 1. Server Rail (ALWAYS Far Left like Discord!) */}
       <nav
         className={`${
           mobileSidebarOpen ? 'flex' : 'hidden md:flex'
-        } fixed md:static inset-y-0 start-0 z-40 w-[72px] shrink-0 bg-[#E3E5EA] dark:bg-[#0B0C0F] border-e border-zinc-300/60 dark:border-zinc-900 flex-col items-center py-3 gap-2 overflow-y-auto`}
+        } fixed md:static inset-y-0 left-0 z-40 w-[72px] shrink-0 bg-[#E3E5EA] dark:bg-[#0B0C0F] border-r border-zinc-300/60 dark:border-zinc-900 flex-col items-center py-3 gap-2 overflow-y-auto`}
       >
         <button
           type="button"
@@ -745,6 +1193,41 @@ function DasmanApp() {
                 setSelectedServerId(srv.id);
                 setActiveArea('server');
                 setMobileSidebarOpen(false);
+              }}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                const items: ContextMenuItem[] = [
+                  {
+                    label: t(language, 'copyInvite'),
+                    icon: <Copy className="w-3.5 h-3.5" />,
+                    onClick: () => {
+                      navigator.clipboard?.writeText(srv.inviteCode).catch(() => {});
+                      showToast(`${t(language, 'inviteCopied')}: ${srv.inviteCode}`);
+                    },
+                  },
+                ];
+                if (srv.ownerId === publicUser.uid || (selectedServerId === srv.id && canOpenServerSettings)) {
+                  items.push({
+                    label: t(language, 'serverSettings'),
+                    icon: <Settings className="w-3.5 h-3.5" />,
+                    onClick: () => {
+                      setSelectedServerId(srv.id);
+                      setActiveArea('server');
+                      setServerSettingsTab(undefined);
+                      setServerSettingsOpen(true);
+                    },
+                  });
+                }
+                if (srv.ownerId !== publicUser.uid) {
+                  items.push({
+                    label: t(language, 'leaveServer'),
+                    icon: <LogOut className="w-3.5 h-3.5" />,
+                    danger: true,
+                    dividerBefore: true,
+                    onClick: () => handleLeaveServer(srv.id),
+                  });
+                }
+                setContextMenu({ x: e.clientX, y: e.clientY, items });
               }}
               title={srv.name}
               className={`relative w-12 h-12 overflow-hidden flex items-center justify-center transition-all shrink-0 ${
@@ -805,11 +1288,12 @@ function DasmanApp() {
         </div>
       </nav>
 
-      {/* 2. Channel / DM Sidebar + Bottom-Left User Panel */}
+      {/* 2. Channel / DM Sidebar + Voice Card + Bottom-Left User Panel */}
       <aside
+        dir={isRtl ? 'rtl' : 'ltr'}
         className={`${
           mobileSidebarOpen ? 'flex' : 'hidden md:flex'
-        } fixed md:static inset-y-0 start-[72px] md:start-auto z-40 w-60 shrink-0 bg-[#F0F1F5] dark:bg-[#131419] border-e border-zinc-300/60 dark:border-zinc-800/80 flex-col`}
+        } fixed md:static inset-y-0 left-[72px] md:left-auto z-40 w-64 shrink-0 bg-[#F0F1F5] dark:bg-[#131419] border-r border-zinc-300/60 dark:border-zinc-800/80 flex-col`}
       >
         {activeArea !== 'server' || !activeServer ? (
           <>
@@ -921,21 +1405,26 @@ function DasmanApp() {
             <header className="h-12 shrink-0 px-4 border-b border-zinc-300/60 dark:border-zinc-800/80 flex items-center justify-between gap-2">
               <span className="font-bold text-sm truncate text-zinc-900 dark:text-white">{activeServer.name}</span>
               <div className="flex items-center gap-1 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => {
-                    navigator.clipboard?.writeText(activeServer.inviteCode);
-                    showToast(`${t(language, 'inviteCopied')}: ${activeServer.inviteCode}`);
-                  }}
-                  title={t(language, 'copyInvite')}
-                  className="p-1.5 rounded hover:bg-zinc-200 dark:hover:bg-zinc-800 text-zinc-500"
-                >
-                  <Copy className="w-3.5 h-3.5" />
-                </button>
-                {isServerAdminOrOwner ? (
+                {canCreateInvites && (
                   <button
                     type="button"
-                    onClick={() => setServerSettingsOpen(true)}
+                    onClick={() => {
+                      navigator.clipboard?.writeText(activeServer.inviteCode).catch(() => {});
+                      showToast(`${t(language, 'inviteCopied')}: ${activeServer.inviteCode}`);
+                    }}
+                    title={t(language, 'copyInvite')}
+                    className="p-1.5 rounded hover:bg-zinc-200 dark:hover:bg-zinc-800 text-zinc-500"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                  </button>
+                )}
+                {canOpenServerSettings ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setServerSettingsTab(undefined);
+                      setServerSettingsOpen(true);
+                    }}
                     title={t(language, 'serverSettings')}
                     className="p-1.5 rounded hover:bg-zinc-200 dark:hover:bg-zinc-800 text-zinc-500"
                   >
@@ -944,7 +1433,7 @@ function DasmanApp() {
                 ) : (
                   <button
                     type="button"
-                    onClick={handleLeaveServer}
+                    onClick={() => handleLeaveServer()}
                     title={t(language, 'leaveServer')}
                     className="p-1.5 rounded hover:bg-rose-500/15 text-zinc-500 hover:text-rose-400"
                   >
@@ -955,11 +1444,11 @@ function DasmanApp() {
             </header>
 
             <div className="flex-1 overflow-y-auto p-2.5 space-y-4">
-              {isServerAdminOrOwner && (
+              {canManageChannels && (
                 <div className="flex items-center gap-1 px-1">
                   <button
                     type="button"
-                    onClick={() => setCreateChannelModal(true)}
+                    onClick={() => openCreateChannelModal('')}
                     className="flex-1 py-1.5 rounded-md bg-violet-600/15 hover:bg-violet-600 text-violet-500 hover:text-white text-[11px] font-semibold flex items-center justify-center gap-1 transition-colors"
                   >
                     <Plus className="w-3 h-3" />
@@ -967,7 +1456,11 @@ function DasmanApp() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => setCreateCategoryModal(true)}
+                    onClick={() => {
+                      setModalError('');
+                      setNewCategoryName('');
+                      setCreateCategoryModal(true);
+                    }}
                     title={t(language, 'createCategory')}
                     className="p-1.5 rounded-md bg-zinc-200 dark:bg-[#232530] text-zinc-500 hover:text-white"
                   >
@@ -976,59 +1469,244 @@ function DasmanApp() {
                 </div>
               )}
 
-              {/* Grouped Channels */}
+              {/* Grouped Channels with Drag & Drop + Nested Voice Participants (Screenshot 4) */}
               {[...serverCategories, { id: '', name: language === 'ar' ? 'عام' : 'OTHER', position: 999 }].map((cat) => {
                 const channelsInCat = visibleChannels.filter((c) => (c.categoryId || '') === cat.id);
                 if (channelsInCat.length === 0 && cat.id === '') return null;
+                const isCatDrop = dragOverCategoryId === (cat.id || '__uncat');
                 return (
-                  <div key={cat.id || 'uncat'} className="space-y-0.5">
-                    <div className="px-2 pb-1 text-[11px] font-semibold text-zinc-500 flex items-center justify-between">
+                  <div
+                    key={cat.id || 'uncat'}
+                    onDragOver={(e) => {
+                      if (!canManageChannels || !dragChannelId) return;
+                      e.preventDefault();
+                      setDragOverCategoryId(cat.id || '__uncat');
+                    }}
+                    onDragLeave={() => setDragOverCategoryId(null)}
+                    onDrop={(e) => {
+                      if (!canManageChannels || !dragChannelId) return;
+                      e.preventDefault();
+                      handleDropChannel(cat.id);
+                    }}
+                    className={`space-y-0.5 rounded-lg transition-colors ${isCatDrop ? 'bg-violet-500/10 ring-1 ring-violet-500/40 p-1' : ''}`}
+                  >
+                    <div
+                      onContextMenu={(e) => {
+                        if (!canManageChannels || !cat.id) return;
+                        e.preventDefault();
+                        setContextMenu({
+                          x: e.clientX,
+                          y: e.clientY,
+                          items: [
+                            {
+                              label: t(language, 'createChannel'),
+                              icon: <Plus className="w-3.5 h-3.5" />,
+                              onClick: () => openCreateChannelModal(cat.id),
+                            },
+                            {
+                              label: t(language, 'editCategory'),
+                              icon: <Pencil className="w-3.5 h-3.5" />,
+                              onClick: () => {
+                                setModalError('');
+                                setEditingCategory(cat);
+                                setNewCategoryName(cat.name);
+                              },
+                            },
+                            {
+                              label: t(language, 'delete'),
+                              icon: <Trash2 className="w-3.5 h-3.5" />,
+                              danger: true,
+                              dividerBefore: true,
+                              onClick: () => handleDeleteCategory(cat),
+                            },
+                          ],
+                        });
+                      }}
+                      className="px-2 pb-1 text-[11px] font-bold tracking-wide text-zinc-500 flex items-center justify-between group"
+                    >
                       <span className="truncate">{cat.name}</span>
+                      {canManageChannels && cat.id && (
+                        <button
+                          type="button"
+                          onClick={() => openCreateChannelModal(cat.id)}
+                          title={t(language, 'createChannel')}
+                          className="opacity-0 group-hover:opacity-100 hover:text-white transition-opacity"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
                     {channelsInCat.map((ch) => {
                       const active = selectedChannelId === ch.id;
                       const roomKey = `srv:${activeServer.id}:${ch.id}`;
                       const liveInVoice = voice.voiceRoomsSummary[roomKey] || [];
+                      const isDropTarget = dragOverChannelId === ch.id;
                       return (
                         <div key={ch.id} className="space-y-0.5">
-                          <div className="group flex items-center gap-1">
+                          <div
+                            draggable={canManageChannels}
+                            onDragStart={() => setDragChannelId(ch.id)}
+                            onDragEnd={() => {
+                              setDragChannelId(null);
+                              setDragOverChannelId(null);
+                              setDragOverCategoryId(null);
+                            }}
+                            onDragOver={(e) => {
+                              if (!canManageChannels || !dragChannelId || dragChannelId === ch.id) return;
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setDragOverChannelId(ch.id);
+                            }}
+                            onDrop={(e) => {
+                              if (!canManageChannels || !dragChannelId) return;
+                              e.preventDefault();
+                              e.stopPropagation();
+                              handleDropChannel(cat.id, ch.id);
+                            }}
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              const items: ContextMenuItem[] = [
+                                {
+                                  label: ch.type === 'voice' ? (language === 'ar' ? 'انضمام للصوت' : 'Join Voice') : (language === 'ar' ? 'فتح الروم' : 'Open Channel'),
+                                  icon: getChannelIcon(ch.type),
+                                  onClick: () => {
+                                    setSelectedChannelId(ch.id);
+                                    if (ch.type === 'voice' && canConnectVoice) voice.joinVoice(roomKey);
+                                  },
+                                },
+                              ];
+                              if (canManageChannels) {
+                                items.push({
+                                  label: t(language, 'editChannel'),
+                                  icon: <Pencil className="w-3.5 h-3.5" />,
+                                  onClick: () => openEditChannelModal(ch),
+                                });
+                                items.push({
+                                  label: t(language, 'delete'),
+                                  icon: <Trash2 className="w-3.5 h-3.5" />,
+                                  danger: true,
+                                  dividerBefore: true,
+                                  onClick: () => handleDeleteChannel(ch),
+                                });
+                              }
+                              setContextMenu({ x: e.clientX, y: e.clientY, items });
+                            }}
+                            className={`group flex items-center gap-0.5 rounded-lg ${isDropTarget ? 'border-t-2 border-violet-500' : ''}`}
+                          >
+                            {canManageChannels && (
+                              <GripVertical className="w-3 h-3 text-zinc-600 opacity-0 group-hover:opacity-100 cursor-grab shrink-0" />
+                            )}
                             <button
                               type="button"
                               onClick={() => {
                                 setSelectedChannelId(ch.id);
                                 setMobileSidebarOpen(false);
                                 if (ch.type === 'voice') {
+                                  if (!canConnectVoice) {
+                                    showToast(t(language, 'noPermission'));
+                                    return;
+                                  }
                                   voice.joinVoice(roomKey);
                                 }
                               }}
-                              className={`flex-1 flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-sm transition-colors min-w-0 ${
+                              className={`flex-1 flex items-center gap-2 px-2 py-1.5 rounded-lg text-sm transition-colors min-w-0 ${
                                 active
-                                  ? 'bg-zinc-200 dark:bg-[#232530] text-zinc-900 dark:text-white font-medium'
+                                  ? 'bg-zinc-200 dark:bg-[#232530] text-zinc-900 dark:text-white font-semibold'
                                   : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-200/60 dark:hover:bg-[#1B1D26]'
                               }`}
                             >
                               {getChannelIcon(ch.type)}
                               <span className="truncate">{ch.name}</span>
+                              {ch.isPrivate && ch.type !== 'private' && (
+                                <Lock className="w-3 h-3 text-zinc-500 ms-auto shrink-0" />
+                              )}
                             </button>
-                            {isServerAdminOrOwner && (
+                            {canManageChannels && (
                               <button
                                 type="button"
-                                onClick={() => deleteDoc(doc(db, `servers/${activeServer.id}/channels`, ch.id))}
-                                className="hidden group-hover:block p-1 text-zinc-400 hover:text-rose-400"
-                                title={t(language, 'delete')}
+                                onClick={() => openEditChannelModal(ch)}
+                                className="hidden group-hover:block p-1 text-zinc-400 hover:text-violet-400"
+                                title={t(language, 'editChannel')}
                               >
-                                <Trash2 className="w-3 h-3" />
+                                <Settings className="w-3 h-3" />
                               </button>
                             )}
                           </div>
+
+                          {/* Nested Voice Channel Participants (Screenshot 4!) */}
                           {ch.type === 'voice' && liveInVoice.length > 0 && (
-                            <div className="ps-7 space-y-1 py-0.5">
-                              {liveInVoice.map((vp) => (
-                                <div key={vp.uid} className="flex items-center gap-2 text-xs text-zinc-400">
-                                  <Avatar src={vp.avatarUrl} name={vp.displayName} size={20} speaking={vp.speaking} />
-                                  <span className="truncate">{vp.displayName}</span>
-                                </div>
-                              ))}
+                            <div className="ps-7 pe-1 space-y-1 py-1">
+                              {liveInVoice.map((vp) => {
+                                const isSelf = vp.uid === publicUser.uid;
+                                const isSpeaking = isSelf ? voice.localSpeaking : vp.speaking;
+                                const isMuted = isSelf ? voice.muted || voice.serverMuted : vp.muted || vp.serverMuted;
+                                const isDeaf = isSelf ? voice.deafened : vp.deafened;
+                                return (
+                                  <div
+                                    key={vp.uid}
+                                    onContextMenu={(e) => {
+                                      e.preventDefault();
+                                      const u = usersMap[vp.uid];
+                                      const items: ContextMenuItem[] = [];
+                                      if (u) {
+                                        items.push({
+                                          label: t(language, 'viewProfile'),
+                                          icon: <Users className="w-3.5 h-3.5" />,
+                                          onClick: () => setProfilePopoverUser(u),
+                                        });
+                                      }
+                                      if (!isSelf && canMuteMembers) {
+                                        items.push({
+                                          label: vp.serverMuted ? t(language, 'serverUnmute') : t(language, 'serverMute'),
+                                          icon: vp.serverMuted ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />,
+                                          onClick: () => voice.adminMuteUser(vp.uid, !vp.serverMuted, roomKey),
+                                        });
+                                        items.push({
+                                          label: t(language, 'disconnectVoice'),
+                                          icon: <PhoneOff className="w-3.5 h-3.5" />,
+                                          danger: true,
+                                          onClick: () => voice.adminDisconnectUser(vp.uid, roomKey),
+                                        });
+                                      }
+                                      if (items.length > 0) {
+                                        setContextMenu({ x: e.clientX, y: e.clientY, items });
+                                      }
+                                    }}
+                                    className="flex items-center justify-between gap-2 px-1.5 py-1 rounded-md hover:bg-zinc-200/40 dark:hover:bg-[#1D1F28] text-xs"
+                                  >
+                                    <div className="flex items-center gap-2 min-w-0">
+                                      <Avatar
+                                        src={vp.avatarUrl}
+                                        name={vp.displayName}
+                                        size={22}
+                                        speaking={isSpeaking && !isMuted}
+                                      />
+                                      <span
+                                        className={`truncate font-medium ${
+                                          isSpeaking && !isMuted
+                                            ? 'text-zinc-900 dark:text-white'
+                                            : 'text-zinc-500 dark:text-zinc-300'
+                                        }`}
+                                      >
+                                        {vp.displayName}
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center gap-1 shrink-0">
+                                      {vp.screenSharing && (
+                                        <span className="px-1 py-0.2 rounded bg-rose-600 text-[9px] font-bold text-white">
+                                          LIVE
+                                        </span>
+                                      )}
+                                      {vp.serverMuted ? (
+                                        <MicOff className="w-3 h-3 text-rose-500" />
+                                      ) : isMuted ? (
+                                        <MicOff className="w-3 h-3 text-zinc-500" />
+                                      ) : null}
+                                      {isDeaf && <VolumeX className="w-3 h-3 text-rose-400" />}
+                                    </div>
+                                  </div>
+                                );
+                              })}
                             </div>
                           )}
                         </div>
@@ -1041,21 +1719,93 @@ function DasmanApp() {
           </>
         )}
 
-        {/* Active Voice Connection Bar */}
+        {/* Voice Connected Floating Card (Screenshot 2!) */}
         {voice.activeRoomId && (
-          <div className="px-3 py-2 bg-emerald-500/10 border-t border-emerald-500/20 flex items-center justify-between gap-2">
-            <div className="min-w-0">
-              <div className="text-[11px] font-bold text-emerald-500">{t(language, 'voiceConnected')}</div>
-              <div className="text-[10px] text-zinc-500 truncate">{voice.participants.length || 1} active</div>
+          <div className="mx-2 mb-2 p-2.5 rounded-xl bg-[#181A22] dark:bg-[#181A22] border border-zinc-800 shadow-lg space-y-2.5">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div
+                  className={`text-xs font-bold flex items-center gap-1.5 ${
+                    voice.connectionState === 'connected'
+                      ? 'text-emerald-400'
+                      : voice.connectionState === 'reconnecting' || voice.connectionState === 'connecting'
+                        ? 'text-amber-400'
+                        : 'text-rose-400'
+                  }`}
+                >
+                  {voice.connectionState === 'connected' ? (
+                    <Signal className="w-3.5 h-3.5 shrink-0" />
+                  ) : voice.connectionState === 'connecting' || voice.connectionState === 'reconnecting' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                  ) : (
+                    <WifiOff className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span className="truncate">
+                    {voice.connectionState === 'connected' && t(language, 'voiceConnected')}
+                    {voice.connectionState === 'connecting' && (language === 'ar' ? 'جاري الاتصال...' : 'Connecting...')}
+                    {voice.connectionState === 'reconnecting' && (language === 'ar' ? 'إعادة الاتصال...' : 'Reconnecting...')}
+                    {(voice.connectionState === 'failed' || voice.connectionState === 'disconnected') &&
+                      (language === 'ar' ? 'انقطع الاتصال' : 'Disconnected')}
+                  </span>
+                </div>
+                <div className="text-[11px] text-zinc-400 truncate mt-0.5">{activeVoiceLabel}</div>
+              </div>
+              <button
+                type="button"
+                onClick={voice.leaveVoice}
+                title={t(language, 'disconnect')}
+                className="p-1.5 rounded-lg bg-zinc-800 hover:bg-rose-600 text-zinc-300 hover:text-white transition-colors shrink-0"
+              >
+                <PhoneOff className="w-3.5 h-3.5" />
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={voice.leaveVoice}
-              title={t(language, 'disconnect')}
-              className="p-1.5 rounded-lg bg-rose-600/20 text-rose-400 hover:bg-rose-600 hover:text-white"
-            >
-              <PhoneOff className="w-3.5 h-3.5" />
-            </button>
+
+            {voice.audioBlocked && (
+              <button
+                type="button"
+                onClick={voice.unlockAudio}
+                className="w-full py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-[11px] font-semibold"
+              >
+                {language === 'ar' ? 'اضغط لتشغيل صوت المكالمة' : 'Click to enable voice audio'}
+              </button>
+            )}
+
+            <div className="grid grid-cols-3 gap-1.5">
+              <button
+                type="button"
+                onClick={voice.toggleCamera}
+                disabled={!canStream && activeArea === 'server'}
+                title={voice.cameraOn ? t(language, 'cameraOff') : t(language, 'cameraOn')}
+                className={`py-1.5 rounded-lg flex items-center justify-center transition-colors disabled:opacity-40 ${
+                  voice.cameraOn ? 'bg-violet-600 text-white' : 'bg-[#262833] text-zinc-300 hover:bg-zinc-700'
+                }`}
+              >
+                <Video className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={voice.toggleScreenShare}
+                disabled={!canStream && activeArea === 'server'}
+                title={voice.screenSharing ? t(language, 'stopScreenShare') : t(language, 'shareScreen')}
+                className={`py-1.5 rounded-lg flex items-center justify-center transition-colors disabled:opacity-40 ${
+                  voice.screenSharing ? 'bg-emerald-600 text-white' : 'bg-[#262833] text-zinc-300 hover:bg-zinc-700'
+                }`}
+              >
+                <MonitorUp className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={voice.toggleMute}
+                title={voice.muted ? t(language, 'unmute') : t(language, 'mute')}
+                className={`py-1.5 rounded-lg flex items-center justify-center transition-colors ${
+                  voice.muted || voice.serverMuted
+                    ? 'bg-rose-600/20 text-rose-400'
+                    : 'bg-[#262833] text-zinc-300 hover:bg-zinc-700'
+                }`}
+              >
+                {voice.muted || voice.serverMuted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+              </button>
+            </div>
           </div>
         )}
 
@@ -1119,7 +1869,7 @@ function DasmanApp() {
       </aside>
 
       {/* 3. Main Viewport */}
-      <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
+      <div dir={isRtl ? 'rtl' : 'ltr'} className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
         {/* Mobile Header Trigger */}
         <div className="md:hidden h-11 shrink-0 px-3 bg-white dark:bg-[#131419] border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between">
           <button type="button" onClick={() => setMobileSidebarOpen(true)} className="p-1.5 rounded-lg hover:bg-zinc-200 dark:hover:bg-zinc-800">
@@ -1131,97 +1881,194 @@ function DasmanApp() {
           </button>
         </div>
 
-        <div className="flex-1 flex min-h-0 overflow-hidden">
+        <div dir="ltr" className="flex-1 flex min-h-0 overflow-hidden">
           {isViewingActiveVoiceRoom ? (
-            <VoiceRoomView
-              roomTitle={activeChannel?.name || 'DASMAN Voice Call'}
-              currentUser={publicUser}
-              participants={voice.participants}
-              remoteStreams={voice.remoteStreams}
-              localVideoStream={voice.localVideoStream}
-              localScreenStream={voice.localScreenStream}
-              muted={voice.muted}
-              deafened={voice.deafened}
-              cameraOn={voice.cameraOn}
-              screenSharing={voice.screenSharing}
-              localSpeaking={voice.localSpeaking}
-              peerVolumes={voice.peerVolumes}
-              language={language}
-              voiceError={voice.voiceError}
-              onToggleMute={voice.toggleMute}
-              onToggleDeafen={voice.toggleDeafen}
-              onToggleCamera={voice.toggleCamera}
-              onToggleScreenShare={voice.toggleScreenShare}
-              onLeave={voice.leaveVoice}
-              onSetUserVolume={voice.setUserVolume}
-            />
+            <div dir={isRtl ? 'rtl' : 'ltr'} className="flex-1 flex min-w-0 min-h-0">
+              <VoiceRoomView
+                roomTitle={activeChannel?.name || (language === 'ar' ? 'مكالمة صوتية' : 'DASMAN Voice Call')}
+                currentUser={publicUser}
+                participants={voice.participants}
+                remoteStreams={voice.remoteStreams}
+                localVideoStream={voice.localVideoStream}
+                localScreenStream={voice.localScreenStream}
+                connectionState={voice.connectionState}
+                peerStates={voice.peerStates}
+                wsConnected={voice.wsConnected}
+                turnConfigured={voice.turnConfigured}
+                audioBlocked={voice.audioBlocked}
+                muted={voice.muted}
+                deafened={voice.deafened}
+                serverMuted={voice.serverMuted}
+                cameraOn={voice.cameraOn}
+                screenSharing={voice.screenSharing}
+                localSpeaking={voice.localSpeaking}
+                peerVolumes={voice.peerVolumes}
+                canMuteMembers={canMuteMembers}
+                canStream={activeArea !== 'server' || canStream}
+                language={language}
+                voiceError={voice.voiceError}
+                onUnlockAudio={voice.unlockAudio}
+                onToggleMute={voice.toggleMute}
+                onToggleDeafen={voice.toggleDeafen}
+                onToggleCamera={voice.toggleCamera}
+                onToggleScreenShare={voice.toggleScreenShare}
+                onOpenSettings={() => setSettingsOpen('voice')}
+                onAdminMute={(targetUid, nextMuted) => voice.adminMuteUser(targetUid, nextMuted)}
+                onAdminDisconnect={(targetUid) => voice.adminDisconnectUser(targetUid)}
+                onLeave={voice.leaveVoice}
+                onSetUserVolume={voice.setUserVolume}
+              />
+            </div>
           ) : activeArea === 'nitro' ? (
-            <NitroView
-              currentUser={publicUser}
-              language={language}
-              onUserUpdated={(patch) => setPublicUser((prev) => (prev ? { ...prev, ...patch } : prev))}
-            />
+            <div dir={isRtl ? 'rtl' : 'ltr'} className="flex-1 flex min-w-0 min-h-0">
+              <NitroView
+                currentUser={publicUser}
+                language={language}
+                onUserUpdated={(patch) => setPublicUser((prev) => (prev ? { ...prev, ...patch } : prev))}
+              />
+            </div>
           ) : activeArea === 'download' ? (
-            <DownloadWindowsView language={language} />
+            <div dir={isRtl ? 'rtl' : 'ltr'} className="flex-1 flex min-w-0 min-h-0">
+              <DownloadWindowsView language={language} />
+            </div>
           ) : activeArea === 'server' && activeServer && activeChannel ? (
             <>
-              <ChatView
-                mode="server"
-                serverId={activeServer.id}
-                channel={activeChannel}
-                currentUser={publicUser}
-                usersMap={usersMap}
-                roles={serverRoles}
-                isAdminOrOwner={isServerAdminOrOwner}
-                canPost={canPostInActiveChannel}
-                language={language}
-                typingUsers={voice.typingMap[`srv:${activeServer.id}:${activeChannel.id}`] || {}}
-                onEmitTyping={voice.emitTyping}
-                onToggleMembers={() => setShowMembers((v) => !v)}
-                showMembersToggle
-                onOpenUserProfile={(u) => setProfilePopoverUser(u)}
-              />
+              <div dir={isRtl ? 'rtl' : 'ltr'} className="flex-1 flex min-w-0 min-h-0">
+                <ChatView
+                  mode="server"
+                  serverId={activeServer.id}
+                  channel={activeChannel}
+                  currentUser={publicUser}
+                  usersMap={usersMap}
+                  roles={serverRoles}
+                  memberRoleColorMap={memberRoleColorMap}
+                  isAdminOrOwner={isServerAdminOrOwner}
+                  canManageMessages={canManageMessages}
+                  canPost={canPostInActiveChannel}
+                  language={language}
+                  typingUsers={voice.typingMap[`srv:${activeServer.id}:${activeChannel.id}`] || {}}
+                  onEmitTyping={voice.emitTyping}
+                  onToggleMembers={() => setShowMembers((v) => !v)}
+                  showMembersToggle
+                  onOpenUserProfile={(u) => setProfilePopoverUser(u)}
+                />
+              </div>
 
-              {/* 4. Server Members List */}
+              {/* 4. Server Members List (ALWAYS Far Right like Discord!) */}
               {showMembers && (
-                <aside className="hidden lg:flex w-60 shrink-0 flex-col bg-[#F0F1F5] dark:bg-[#131419] border-s border-zinc-200 dark:border-zinc-800/80 p-3 overflow-y-auto space-y-2">
-                  <div className="px-2 text-[11px] font-semibold text-zinc-500">
-                    {t(language, 'members')} — {serverMembers.length}
-                  </div>
-                  {serverMembers.map((m) => {
-                    const u = usersMap[m.uid];
-                    if (!u) return null;
-                    const eff =
-                      voice.presenceMap[m.uid] === 'online' ||
-                      voice.presenceMap[m.uid] === 'idle' ||
-                      voice.presenceMap[m.uid] === 'dnd'
-                        ? (voice.presenceMap[m.uid] as 'online' | 'idle' | 'dnd')
-                        : 'offline';
-                    const topRole = serverRoles.find((r) => m.roleIds.includes(r.id));
-                    return (
-                      <button
-                        key={m.uid}
-                        type="button"
-                        onClick={() => setProfilePopoverUser(u)}
-                        className="w-full flex items-center gap-2.5 px-2 py-1.5 rounded-lg hover:bg-zinc-200/60 dark:hover:bg-[#1D1F28] text-start transition-colors"
+                <aside
+                  dir={isRtl ? 'rtl' : 'ltr'}
+                  className="hidden lg:flex w-60 shrink-0 flex-col bg-[#F0F1F5] dark:bg-[#131419] border-l border-zinc-200 dark:border-zinc-800/80 p-3 overflow-y-auto space-y-4"
+                >
+                  {groupedMembers.map((grp) => (
+                    <div key={grp.id} className="space-y-1">
+                      <div
+                        className="px-2 text-[10px] font-bold tracking-wider truncate"
+                        style={{ color: grp.color || '#71717a' }}
                       >
-                        <Avatar src={u.avatarUrl} name={u.displayName} size={32} status={eff} />
-                        <div className="min-w-0">
-                          <div
-                            className="text-xs font-semibold truncate flex items-center gap-1"
-                            style={{ color: topRole?.color }}
+                        {grp.label} — {grp.members.length}
+                      </div>
+                      {grp.members.map((m) => {
+                        const u = usersMap[m.uid];
+                        if (!u) return null;
+                        const eff =
+                          voice.presenceMap[m.uid] === 'online' ||
+                          voice.presenceMap[m.uid] === 'idle' ||
+                          voice.presenceMap[m.uid] === 'dnd'
+                            ? (voice.presenceMap[m.uid] as 'online' | 'idle' | 'dnd')
+                            : 'offline';
+                        const topRole = serverRoles.find((r) => (m.roleIds || []).includes(r.id));
+                        const isSelf = m.uid === publicUser.uid;
+                        const canAct = canManageTargetMember(
+                          { isOwner: myStats.isOwner, highestRolePos: myStats.highestRolePos, uid: publicUser.uid },
+                          m,
+                          serverRoles,
+                          activeServer
+                        );
+                        return (
+                          <button
+                            key={m.uid}
+                            type="button"
+                            onClick={() => setProfilePopoverUser(u)}
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              const items: ContextMenuItem[] = [
+                                {
+                                  label: t(language, 'viewProfile'),
+                                  icon: <Users className="w-3.5 h-3.5" />,
+                                  onClick: () => setProfilePopoverUser(u),
+                                },
+                              ];
+                              if (!isSelf) {
+                                items.push({
+                                  label: t(language, 'messageUser'),
+                                  icon: <MessageSquare className="w-3.5 h-3.5" />,
+                                  onClick: () => handleOpenOrCreateDm(m.uid),
+                                });
+                                items.push({
+                                  label: t(language, 'startCall'),
+                                  icon: <Phone className="w-3.5 h-3.5" />,
+                                  onClick: () => handleCallFriend(m.uid),
+                                });
+                                if (canKickMembers && canAct) {
+                                  items.push({
+                                    label: t(language, 'kick'),
+                                    icon: <UserX className="w-3.5 h-3.5" />,
+                                    danger: true,
+                                    dividerBefore: true,
+                                    onClick: () => handleMemberModeration('kick', m),
+                                  });
+                                }
+                                if (canBanMembers && canAct) {
+                                  items.push({
+                                    label: t(language, 'ban'),
+                                    icon: <Ban className="w-3.5 h-3.5" />,
+                                    danger: true,
+                                    onClick: () => handleMemberModeration('ban', m),
+                                  });
+                                }
+                                items.push({
+                                  label: t(language, 'blockUser'),
+                                  icon: <Ban className="w-3.5 h-3.5" />,
+                                  dividerBefore: !(canKickMembers || canBanMembers),
+                                  onClick: () => handleMemberModeration('block', m),
+                                });
+                                items.push({
+                                  label: t(language, 'reportUser'),
+                                  icon: <Flag className="w-3.5 h-3.5" />,
+                                  danger: true,
+                                  onClick: () => handleMemberModeration('report', m),
+                                });
+                              }
+                              setContextMenu({ x: e.clientX, y: e.clientY, items });
+                            }}
+                            className={`w-full flex items-center gap-2.5 px-2 py-1.5 rounded-lg hover:bg-zinc-200/60 dark:hover:bg-[#1D1F28] text-start transition-colors ${
+                              eff === 'offline' ? 'opacity-55 hover:opacity-100' : ''
+                            }`}
                           >
-                            <span className="truncate">{m.nickname || u.displayName}</span>
-                            {u.nitroActive && <NitroBadge size={11} />}
-                            {m.isOwner && <Shield className="w-3 h-3 text-amber-400 shrink-0" />}
-                          </div>
-                          {topRole && (
-                            <div className="text-[10px] text-zinc-500 truncate">{topRole.name}</div>
-                          )}
-                        </div>
-                      </button>
-                    );
-                  })}
+                            <Avatar src={u.avatarUrl} name={u.displayName} size={32} status={eff} />
+                            <div className="min-w-0">
+                              <div
+                                className="text-xs font-semibold truncate flex items-center gap-1"
+                                style={{ color: topRole?.color }}
+                              >
+                                <span className="truncate">{m.nickname || u.displayName}</span>
+                                {u.nitroActive && <NitroBadge size={11} />}
+                                {(m.isOwner || m.uid === activeServer.ownerId) && (
+                                  <Crown className="w-3 h-3 text-amber-400 shrink-0" />
+                                )}
+                              </div>
+                              {u.customStatus ? (
+                                <div className="text-[10px] text-zinc-500 truncate">{u.customStatus}</div>
+                              ) : topRole ? (
+                                <div className="text-[10px] text-zinc-500 truncate">{topRole.name}</div>
+                              ) : null}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ))}
                 </aside>
               )}
             </>
@@ -1264,7 +2111,10 @@ function DasmanApp() {
 
       {/* Incoming Call Modal */}
       {voice.incomingCall && (
-        <div className="fixed bottom-5 end-5 z-50 w-72 rounded-2xl bg-[#14151B] border border-violet-500/60 shadow-2xl p-5 space-y-4 animate-panel-in">
+        <div
+          dir={isRtl ? 'rtl' : 'ltr'}
+          className="fixed bottom-5 right-5 z-50 w-72 rounded-2xl bg-[#14151B] border border-violet-500/60 shadow-2xl p-5 space-y-4 animate-panel-in"
+        >
           <div className="flex items-center gap-3">
             <Avatar src={voice.incomingCall.fromAvatar} name={voice.incomingCall.fromName} size={44} speaking />
             <div className="min-w-0">
@@ -1276,11 +2126,10 @@ function DasmanApp() {
             <button
               type="button"
               onClick={async () => {
-                const rId = voice.incomingCall!.roomId;
-                voice.setIncomingCall(null);
+                const call = voice.incomingCall!;
                 setActiveArea('home');
                 setSelectedDmId(null);
-                await voice.joinVoice(rId);
+                await voice.acceptIncomingCall(call);
               }}
               className="flex-1 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center justify-center gap-1"
             >
@@ -1289,7 +2138,7 @@ function DasmanApp() {
             </button>
             <button
               type="button"
-              onClick={() => voice.setIncomingCall(null)}
+              onClick={() => voice.declineIncomingCall(voice.incomingCall!)}
               className="flex-1 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold flex items-center justify-center gap-1"
             >
               <PhoneOff className="w-3.5 h-3.5" />
@@ -1299,9 +2148,40 @@ function DasmanApp() {
         </div>
       )}
 
+      {/* Outgoing Call Status Banner */}
+      {voice.callStatus && (
+        <div
+          dir={isRtl ? 'rtl' : 'ltr'}
+          className="fixed top-14 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-xl bg-[#161820] border border-violet-500/50 text-white text-xs font-medium shadow-xl flex items-center gap-3"
+        >
+          <span>
+            {voice.callStatus.type === 'calling' &&
+              (language === 'ar'
+                ? `جاري الاتصال بـ ${voice.callStatus.targetName}...`
+                : `Calling ${voice.callStatus.targetName}...`)}
+            {voice.callStatus.type === 'declined' &&
+              (language === 'ar'
+                ? `تم رفض المكالمة من ${voice.callStatus.targetName}`
+                : `${voice.callStatus.targetName} declined the call`)}
+            {voice.callStatus.type === 'ended' &&
+              (language === 'ar' ? 'انتهت المكالمة' : 'Call ended')}
+          </span>
+          <button
+            type="button"
+            onClick={() => voice.setCallStatus(null)}
+            className="text-zinc-400 hover:text-white"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Toast Notice */}
       {toast && (
-        <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-xl bg-zinc-900 border border-violet-500/50 text-white text-xs font-medium shadow-xl">
+        <div
+          dir={isRtl ? 'rtl' : 'ltr'}
+          className="fixed top-4 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-xl bg-zinc-900 border border-violet-500/50 text-white text-xs font-medium shadow-xl"
+        >
           {toast}
         </div>
       )}
@@ -1331,6 +2211,7 @@ function DasmanApp() {
           roles={serverRoles}
           usersMap={usersMap}
           language={language}
+          initialTab={serverSettingsTab}
           onClose={() => setServerSettingsOpen(false)}
           onServerDeleted={() => {
             setSelectedServerId(null);
@@ -1350,15 +2231,26 @@ function DasmanApp() {
         />
       )}
 
+      {/* Global Context Menu */}
+      {contextMenu && (
+        <ContextMenu
+          x={contextMenu.x}
+          y={contextMenu.y}
+          items={contextMenu.items}
+          rtl={isRtl}
+          onClose={() => setContextMenu(null)}
+        />
+      )}
+
       {/* Create Server Modal */}
       {createServerModal && (
-        <div className="fixed inset-0 bg-black/70 z-50 flex items-center justify-center p-4">
+        <div dir={isRtl ? 'rtl' : 'ltr'} className="fixed inset-0 bg-black/70 z-50 flex items-center justify-center p-4">
           <form onSubmit={handleCreateServer} className="w-full max-w-md bg-white dark:bg-[#181920] border border-zinc-200 dark:border-zinc-800 rounded-2xl p-6 space-y-4">
             <div className="flex justify-between items-center">
               <h3 className="text-lg font-bold">{t(language, 'createServer')}</h3>
               <button type="button" onClick={() => setCreateServerModal(false)}><X className="w-4 h-4" /></button>
             </div>
-            {modalError && <p className="text-xs text-rose-400">{modalError}</p>}
+            {modalError && <p className="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-lg p-2.5">{modalError}</p>}
             <input
               required
               value={newServerName}
@@ -1375,7 +2267,10 @@ function DasmanApp() {
             />
             <div className="flex justify-end gap-2">
               <button type="button" onClick={() => setCreateServerModal(false)} className="px-4 py-2 text-xs text-zinc-500">{t(language, 'cancel')}</button>
-              <button type="submit" className="px-5 py-2 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold">{t(language, 'createServer')}</button>
+              <button type="submit" disabled={modalBusy} className="px-5 py-2 rounded-lg bg-violet-600 hover:bg-violet-500 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5">
+                {modalBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>{t(language, 'createServer')}</span>
+              </button>
             </div>
           </form>
         </div>
@@ -1383,13 +2278,13 @@ function DasmanApp() {
 
       {/* Join Server Modal */}
       {joinServerModal && (
-        <div className="fixed inset-0 bg-black/70 z-50 flex items-center justify-center p-4">
+        <div dir={isRtl ? 'rtl' : 'ltr'} className="fixed inset-0 bg-black/70 z-50 flex items-center justify-center p-4">
           <form onSubmit={handleJoinServer} className="w-full max-w-md bg-white dark:bg-[#181920] border border-zinc-200 dark:border-zinc-800 rounded-2xl p-6 space-y-4">
             <div className="flex justify-between items-center">
               <h3 className="text-lg font-bold">{t(language, 'joinServer')}</h3>
               <button type="button" onClick={() => setJoinServerModal(false)}><X className="w-4 h-4" /></button>
             </div>
-            {modalError && <p className="text-xs text-rose-400">{modalError}</p>}
+            {modalError && <p className="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-lg p-2.5">{modalError}</p>}
             <input
               required
               dir="ltr"
@@ -1400,39 +2295,71 @@ function DasmanApp() {
             />
             <div className="flex justify-end gap-2">
               <button type="button" onClick={() => setJoinServerModal(false)} className="px-4 py-2 text-xs text-zinc-500">{t(language, 'cancel')}</button>
-              <button type="submit" className="px-5 py-2 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold">{t(language, 'joinServer')}</button>
+              <button type="submit" disabled={modalBusy} className="px-5 py-2 rounded-lg bg-violet-600 hover:bg-violet-500 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5">
+                {modalBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>{t(language, 'joinServer')}</span>
+              </button>
             </div>
           </form>
         </div>
       )}
 
-      {/* Create Channel Modal */}
-      {createChannelModal && (
-        <div className="fixed inset-0 bg-black/70 z-50 flex items-center justify-center p-4">
-          <form onSubmit={handleCreateChannel} className="w-full max-w-md bg-white dark:bg-[#181920] border border-zinc-200 dark:border-zinc-800 rounded-2xl p-6 space-y-4">
+      {/* Create / Edit Channel Modal */}
+      {(createChannelModal || editingChannel) && (
+        <div dir={isRtl ? 'rtl' : 'ltr'} className="fixed inset-0 bg-black/70 z-50 flex items-center justify-center p-4">
+          <form
+            onSubmit={editingChannel ? handleSaveEditChannel : handleCreateChannel}
+            className="w-full max-w-md bg-white dark:bg-[#181920] border border-zinc-200 dark:border-zinc-800 rounded-2xl p-6 space-y-4 max-h-[90vh] overflow-y-auto"
+          >
             <div className="flex justify-between items-center">
-              <h3 className="text-lg font-bold">{t(language, 'createChannel')}</h3>
-              <button type="button" onClick={() => setCreateChannelModal(false)}><X className="w-4 h-4" /></button>
+              <h3 className="text-lg font-bold">
+                {editingChannel ? t(language, 'editChannel') : t(language, 'createChannel')}
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  setCreateChannelModal(false);
+                  setEditingChannel(null);
+                  setModalError('');
+                }}
+              >
+                <X className="w-4 h-4" />
+              </button>
             </div>
-            <input
-              required
-              value={newChannelName}
-              onChange={(e) => setNewChannelName(e.target.value)}
-              placeholder={t(language, 'channelName')}
-              className="w-full px-3 py-2.5 rounded-lg bg-zinc-100 dark:bg-[#111218] border border-zinc-300 dark:border-zinc-700 text-sm"
-            />
-            <select
-              value={newChannelType}
-              onChange={(e) => setNewChannelType(e.target.value as ChannelType)}
-              className="w-full px-3 py-2.5 rounded-lg bg-zinc-100 dark:bg-[#111218] border border-zinc-300 dark:border-zinc-700 text-sm"
-            >
-              <option value="text">{t(language, 'textChannel')}</option>
-              <option value="voice">{t(language, 'voiceChannel')}</option>
-              <option value="announcement">{t(language, 'announcementChannel')}</option>
-              <option value="private">{t(language, 'privateChannel')}</option>
-              <option value="staff">{t(language, 'staffChannel')}</option>
-              <option value="role">{t(language, 'roleChannel')}</option>
-            </select>
+
+            {modalError && (
+              <p className="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-lg p-2.5">
+                {modalError}
+              </p>
+            )}
+
+            <div className="space-y-1">
+              <label className="text-xs font-semibold text-zinc-500">{t(language, 'channelName')}</label>
+              <input
+                required
+                value={newChannelName}
+                onChange={(e) => setNewChannelName(e.target.value)}
+                placeholder={t(language, 'channelName')}
+                className="w-full px-3 py-2.5 rounded-lg bg-zinc-100 dark:bg-[#111218] border border-zinc-300 dark:border-zinc-700 text-sm"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-xs font-semibold text-zinc-500">{t(language, 'channelType')}</label>
+              <select
+                value={newChannelType}
+                onChange={(e) => setNewChannelType(e.target.value as ChannelType)}
+                className="w-full px-3 py-2.5 rounded-lg bg-zinc-100 dark:bg-[#111218] border border-zinc-300 dark:border-zinc-700 text-sm"
+              >
+                <option value="text">{t(language, 'textChannel')}</option>
+                <option value="voice">{t(language, 'voiceChannel')}</option>
+                <option value="announcement">{t(language, 'announcementChannel')}</option>
+                <option value="private">{t(language, 'privateChannel')}</option>
+                <option value="staff">{t(language, 'staffChannel')}</option>
+                <option value="role">{t(language, 'roleChannel')}</option>
+              </select>
+            </div>
+
             <select
               value={newChannelCategoryId}
               onChange={(e) => setNewChannelCategoryId(e.target.value)}
@@ -1443,22 +2370,127 @@ function DasmanApp() {
                 <option key={c.id} value={c.id}>{c.name}</option>
               ))}
             </select>
-            <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setCreateChannelModal(false)} className="px-4 py-2 text-xs text-zinc-500">{t(language, 'cancel')}</button>
-              <button type="submit" className="px-5 py-2 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold">{t(language, 'createChannel')}</button>
+
+            <input
+              value={newChannelTopic}
+              onChange={(e) => setNewChannelTopic(e.target.value)}
+              placeholder={t(language, 'channelTopic')}
+              className="w-full px-3 py-2 rounded-lg bg-zinc-100 dark:bg-[#111218] border border-zinc-300 dark:border-zinc-700 text-sm"
+            />
+
+            <label className="flex items-center gap-2 text-xs text-zinc-400 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={newChannelPrivate || newChannelType === 'private'}
+                disabled={newChannelType === 'private'}
+                onChange={(e) => setNewChannelPrivate(e.target.checked)}
+                className="accent-violet-600"
+              />
+              <span>{t(language, 'privateHidden')}</span>
+            </label>
+
+            {(newChannelPrivate || newChannelType === 'private' || newChannelType === 'role') && serverRoles.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-semibold text-zinc-400">{t(language, 'allowedRoles')}</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {serverRoles.map((r) => {
+                    const checked = newChannelAllowedRoles.includes(r.id);
+                    return (
+                      <button
+                        key={r.id}
+                        type="button"
+                        onClick={() =>
+                          setNewChannelAllowedRoles((prev) =>
+                            prev.includes(r.id) ? prev.filter((id) => id !== r.id) : [...prev, r.id]
+                          )
+                        }
+                        className={`px-2.5 py-1 rounded-md text-[11px] border ${
+                          checked ? 'border-transparent text-white' : 'border-zinc-600 text-zinc-400'
+                        }`}
+                        style={checked ? { backgroundColor: r.color } : undefined}
+                      >
+                        {r.name}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <div className="flex items-center justify-between gap-2 pt-1">
+              <div>
+                {editingChannel && canManageChannels && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleDeleteChannel(editingChannel);
+                      setEditingChannel(null);
+                    }}
+                    className="px-3 py-2 rounded-lg text-xs text-rose-400 hover:bg-rose-500/15"
+                  >
+                    {t(language, 'delete')}
+                  </button>
+                )}
+              </div>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCreateChannelModal(false);
+                    setEditingChannel(null);
+                    setModalError('');
+                  }}
+                  className="px-4 py-2 text-xs text-zinc-500"
+                >
+                  {t(language, 'cancel')}
+                </button>
+                <button
+                  type="submit"
+                  disabled={modalBusy}
+                  className="px-5 py-2 rounded-lg bg-violet-600 hover:bg-violet-500 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                >
+                  {modalBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>
+                    {modalBusy
+                      ? t(language, 'pleaseWait')
+                      : editingChannel
+                        ? t(language, 'saveChanges')
+                        : t(language, 'createChannel')}
+                  </span>
+                </button>
+              </div>
             </div>
           </form>
         </div>
       )}
 
-      {/* Create Category Modal */}
-      {createCategoryModal && (
-        <div className="fixed inset-0 bg-black/70 z-50 flex items-center justify-center p-4">
-          <form onSubmit={handleCreateCategory} className="w-full max-w-md bg-white dark:bg-[#181920] border border-zinc-200 dark:border-zinc-800 rounded-2xl p-6 space-y-4">
+      {/* Create / Edit Category Modal */}
+      {(createCategoryModal || editingCategory) && (
+        <div dir={isRtl ? 'rtl' : 'ltr'} className="fixed inset-0 bg-black/70 z-50 flex items-center justify-center p-4">
+          <form
+            onSubmit={editingCategory ? handleSaveEditCategory : handleCreateCategory}
+            className="w-full max-w-md bg-white dark:bg-[#181920] border border-zinc-200 dark:border-zinc-800 rounded-2xl p-6 space-y-4"
+          >
             <div className="flex justify-between items-center">
-              <h3 className="text-lg font-bold">{t(language, 'createCategory')}</h3>
-              <button type="button" onClick={() => setCreateCategoryModal(false)}><X className="w-4 h-4" /></button>
+              <h3 className="text-lg font-bold">
+                {editingCategory ? t(language, 'editCategory') : t(language, 'createCategory')}
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  setCreateCategoryModal(false);
+                  setEditingCategory(null);
+                  setModalError('');
+                }}
+              >
+                <X className="w-4 h-4" />
+              </button>
             </div>
+            {modalError && (
+              <p className="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-lg p-2.5">
+                {modalError}
+              </p>
+            )}
             <input
               required
               value={newCategoryName}
@@ -1467,8 +2499,27 @@ function DasmanApp() {
               className="w-full px-3 py-2.5 rounded-lg bg-zinc-100 dark:bg-[#111218] border border-zinc-300 dark:border-zinc-700 text-sm"
             />
             <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setCreateCategoryModal(false)} className="px-4 py-2 text-xs text-zinc-500">{t(language, 'cancel')}</button>
-              <button type="submit" className="px-5 py-2 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold">{t(language, 'createCategory')}</button>
+              <button
+                type="button"
+                onClick={() => {
+                  setCreateCategoryModal(false);
+                  setEditingCategory(null);
+                  setModalError('');
+                }}
+                className="px-4 py-2 text-xs text-zinc-500"
+              >
+                {t(language, 'cancel')}
+              </button>
+              <button
+                type="submit"
+                disabled={modalBusy}
+                className="px-5 py-2 rounded-lg bg-violet-600 hover:bg-violet-500 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                {modalBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>
+                  {editingCategory ? t(language, 'saveChanges') : t(language, 'createCategory')}
+                </span>
+              </button>
             </div>
           </form>
         </div>
